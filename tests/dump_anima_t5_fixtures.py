@@ -6,7 +6,7 @@ whose T5TokenizerFast wrapper pulls in an unrelated broken `regex` version
 check in some environments). Dumps {prompt, ids} pairs for a set of test
 prompts covering: plain ASCII words, punctuation, multiple consecutive
 spaces, leading/trailing whitespace, a single character, and an empty
-string — the cases the Zig port (src/t5_tokenizer.zig) is expected to match
+string — the cases the Zig port (src/plugins/anima/t5_tokenizer.zig) is expected to match
 exactly (see its module doc for the one documented gap: full Unicode NFKC
 normalization is not implemented, so exotic composed-Unicode prompts are
 excluded here).

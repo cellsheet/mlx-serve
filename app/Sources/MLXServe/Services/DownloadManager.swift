@@ -361,8 +361,9 @@ class DownloadManager: ObservableObject {
     }
 
     /// The file beside config.json that makes a media `model_type` a COMPLETE
-    /// pack. Twin of `model_discovery.requiredMediaMarker`: the server skips a
-    /// dir without it, so the app must not hand it that dir by path.
+    /// pack. Twin of `discovery.zig`'s `requiredMediaMarker` (which reads the media
+    /// plugins' tables): the server skips a dir without it, so the app must not
+    /// hand it that dir by path.
     nonisolated static func requiredMediaMarker(modelType: String) -> String? {
         switch modelType {
         case "AudioVideo": return "connector.safetensors"
@@ -372,6 +373,7 @@ class DownloadManager: ObservableObject {
         case "acestep": return "text_encoder/model.safetensors"
         case "stable_audio3": return "t5gemma-b-b-ul2/model.safetensors"
         case "moss_image": return "vae/diffusion_pytorch_model.safetensors"
+        case "anima": return "transformer.safetensors"
         case "trellis2": return "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16.safetensors"
         case "pixal3d": return "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors"
         case "idol": return "vae/model.safetensors"

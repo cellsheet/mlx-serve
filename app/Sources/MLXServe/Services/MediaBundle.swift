@@ -385,7 +385,7 @@ extension MediaBundle {
     /// Anima (`scripts/convert_anima_weights.py` output): a flat single-repo
     /// layout — top-level `transformer.safetensors`/`text_encoder.safetensors`/
     /// `vae.safetensors` + `tokenizer/`/`t5_tokenizer/` subdirs + `config.json`
-    /// (see `src/anima.zig`'s module doc for the exact list). Recursive
+    /// (see `src/plugins/anima/anima.zig`'s module doc for the exact list). Recursive
     /// download; ready when every top-level marker is present. There is no
     /// PUBLISHED mirror this points at today — this factory exists so a repo
     /// matching the layout (a user's own conversion, uploaded or discovered

@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Convert circlestone-labs/Anima ComfyUI split_files into the flat layout
-mlx-serve's `src/anima.zig` `Engine` loads.
+mlx-serve's `src/plugins/anima/anima.zig` `Engine` loads.
 
 USER-RUN. Pure stdlib (no torch/mlx/safetensors) — every source file is
-already a plain safetensors file with the exact key names `src/anima.zig`
+already a plain safetensors file with the exact key names `src/plugins/anima/anima.zig`
 reads (`model.diffusion_model.*` for the DiT+adapter, `model.layers.*` for
 the Qwen3-0.6B TE, `decoder.*`/`conv2.*` for the VAE), so conversion is a
 straight file copy plus a small `config.json`. The engine loader upcasts

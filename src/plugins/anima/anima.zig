@@ -27,14 +27,13 @@
 //! `ModelSamplingDiscreteFlow`, which confirms this is the right mixin.
 
 const std = @import("std");
-const mlx = @import("mlx.zig");
-const model_mod = @import("model.zig");
-const log = @import("log.zig");
-const tok_mod = @import("tokenizer.zig");
+const mlx = @import("../../mlx/ffi.zig");
+const model_mod = @import("../../sdk/weights/load.zig");
+const log = @import("../../sdk/util/log.zig");
+const tok_mod = @import("../../sdk/tokenizer/tokenizer.zig");
 const t5_tok_mod = @import("t5_tokenizer.zig");
-const krea = @import("krea.zig");
-const sse = @import("gen_sse.zig");
-const lora_mod = @import("lora.zig");
+const sse = @import("../../sdk/media/progress.zig");
+const lora_mod = @import("../../sdk/weights/lora.zig");
 
 const Weights = model_mod.Weights;
 const S = mlx.mlx_stream;
@@ -380,12 +379,40 @@ fn adapterPrefix(w: *const Weights) []const u8 {
     if (w.get("net.llm_adapter.embed.weight") != null) return "net.llm_adapter";
     return "model.diffusion_model.llm_adapter";
 }
-const ADAPTER_DIM: u32 = 1024;
 const ADAPTER_HEADS: u32 = 16;
-const ADAPTER_HEAD_DIM: u32 = ADAPTER_DIM / ADAPTER_HEADS; // 64
-const ADAPTER_LAYERS: u32 = 6;
 const ADAPTER_ROPE_THETA: f32 = 10000.0;
 const ADAPTER_EPS: f32 = 1e-6;
+
+/// The number of consecutive `<prefix><N>.` key runs in the map — the layer count a pack actually carries.
+/// `prefix` ends at the dot before the number (e.g. `model.layers.`).
+fn countLayerRun(w: *const Weights, prefix: []const u8) !u32 {
+    var n: u32 = 0;
+    var it = w.map.iterator();
+    while (it.next()) |e| {
+        const k = e.key_ptr.*;
+        if (!std.mem.startsWith(u8, k, prefix)) continue;
+        const tail = k[prefix.len..];
+        var i: usize = 0;
+        while (i < tail.len and tail[i] >= '0' and tail[i] <= '9') i += 1;
+        if (i == 0 or i >= tail.len or tail[i] != '.') continue;
+        const idx = std.fmt.parseInt(u32, tail[0..i], 10) catch continue;
+        n = @max(n, idx + 1);
+    }
+    if (n == 0) {
+        log.err("[anima] no layer keys under {s}\n", .{prefix});
+        return error.MissingAnimaWeight;
+    }
+    return n;
+}
+
+/// `rows` split into `heads` equal head dims; a width that does not divide is refused by name, not truncated.
+fn headDimOf(rows: u32, heads: u32, what: []const u8) !u32 {
+    if (heads == 0 or rows == 0 or rows % heads != 0) {
+        log.err("[anima] {s} width {d} does not divide into {d} heads\n", .{ what, rows, heads });
+        return error.BadAnimaGeometry;
+    }
+    return rows / heads;
+}
 
 const AttnW = struct {
     q_proj: mlx.mlx_array,
@@ -430,21 +457,34 @@ const AdapterBlockW = struct {
 };
 
 pub const Adapter = struct {
-    embed: mlx.mlx_array, // [32128, 1024]
-    blocks: [ADAPTER_LAYERS]AdapterBlockW,
+    embed: mlx.mlx_array, // [t5 vocab, dim] — the dim it was trained at, from the pack
+    blocks: []AdapterBlockW,
     out_proj_w: mlx.mlx_array,
     out_proj_b: mlx.mlx_array,
     norm: mlx.mlx_array,
     dtype: mlx.mlx_dtype,
+    head_dim: u32, // q_proj rows / ADAPTER_HEADS (64 for the 2B pack)
+    alloc: std.mem.Allocator,
 
     pub fn load(w: *const Weights, a: std.mem.Allocator, dtype: mlx.mlx_dtype, s: S) !Adapter {
         var self: Adapter = undefined;
         self.dtype = dtype;
-        self.embed = try loadWKey(w, a, "{s}.embed.weight", .{adapterPrefix(w)}, dtype, false, s);
-        self.out_proj_w = try loadWKey(w, a, "{s}.out_proj.weight", .{adapterPrefix(w)}, dtype, true, s);
-        self.out_proj_b = try loadWKey(w, a, "{s}.out_proj.bias", .{adapterPrefix(w)}, dtype, false, s);
-        self.norm = try loadWKey(w, a, "{s}.norm.weight", .{adapterPrefix(w)}, dtype, false, s);
-        for (0..ADAPTER_LAYERS) |i| {
+        self.alloc = a;
+        const pfx = adapterPrefix(w);
+        const layers = try countLayerRun(w, try std.fmt.allocPrint(a, "{s}.blocks.", .{pfx}));
+        const qkey = try std.fmt.allocPrint(a, "{s}.blocks.0.self_attn.q_proj.weight", .{pfx});
+        const q_raw = w.get(qkey) orelse {
+            log.err("[anima] missing weight: {s}\n", .{qkey});
+            return error.MissingAnimaWeight;
+        };
+        self.head_dim = try headDimOf(@intCast(mlx.getShape(q_raw)[0]), ADAPTER_HEADS, "adapter");
+        self.embed = try loadWKey(w, a, "{s}.embed.weight", .{pfx}, dtype, false, s);
+        self.out_proj_w = try loadWKey(w, a, "{s}.out_proj.weight", .{pfx}, dtype, true, s);
+        self.out_proj_b = try loadWKey(w, a, "{s}.out_proj.bias", .{pfx}, dtype, false, s);
+        self.norm = try loadWKey(w, a, "{s}.norm.weight", .{pfx}, dtype, false, s);
+        self.blocks = try a.alloc(AdapterBlockW, layers);
+        errdefer a.free(self.blocks);
+        for (0..layers) |i| {
             self.blocks[i] = try loadAdapterBlock(w, a, i, dtype, s);
         }
         return self;
@@ -452,7 +492,8 @@ pub const Adapter = struct {
 
     pub fn deinit(self: *Adapter) void {
         _ = mlx.mlx_array_free(self.embed);
-        for (&self.blocks) |*b| b.deinit();
+        for (self.blocks) |*b| b.deinit();
+        self.alloc.free(self.blocks);
         _ = mlx.mlx_array_free(self.out_proj_w);
         _ = mlx.mlx_array_free(self.out_proj_b);
         _ = mlx.mlx_array_free(self.norm);
@@ -469,24 +510,24 @@ pub const Adapter = struct {
         errdefer _ = mlx.mlx_array_free(x);
         // in_proj is Identity (model_dim == target_dim).
 
-        // RoPE tables (computed on host, uploaded as [1,1,S,64] for broadcast).
-        const cos_q = try ropeCos(a, M, self.dtype, s);
+        // RoPE tables (computed on host, uploaded as [1,1,S,head_dim] for broadcast).
+        const cos_q = try ropeCos(a, M, self.head_dim, self.dtype, s);
         defer _ = mlx.mlx_array_free(cos_q);
-        const sin_q = try ropeSin(a, M, self.dtype, s);
+        const sin_q = try ropeSin(a, M, self.head_dim, self.dtype, s);
         defer _ = mlx.mlx_array_free(sin_q);
-        const cos_ctx = try ropeCos(a, L, self.dtype, s);
+        const cos_ctx = try ropeCos(a, L, self.head_dim, self.dtype, s);
         defer _ = mlx.mlx_array_free(cos_ctx);
-        const sin_ctx = try ropeSin(a, L, self.dtype, s);
+        const sin_ctx = try ropeSin(a, L, self.head_dim, self.dtype, s);
         defer _ = mlx.mlx_array_free(sin_ctx);
 
         const ctx = try astype(qwen_hidden, self.dtype, s);
         defer _ = mlx.mlx_array_free(ctx);
 
-        for (&self.blocks) |*b| {
+        for (self.blocks) |*b| {
             // self-attention (queries attend to themselves; rope on q AND k).
             const ns = try rmsNorm(x, b.norm_self, ADAPTER_EPS, s);
             defer _ = mlx.mlx_array_free(ns);
-            const sa = try adapterAttn(&b.self_attn, ns, ns, cos_q, sin_q, cos_q, sin_q, s);
+            const sa = try adapterAttn(&b.self_attn, ns, ns, cos_q, sin_q, cos_q, sin_q, self.head_dim, s);
             defer _ = mlx.mlx_array_free(sa);
             const x1 = try add(x, sa, s);
             _ = mlx.mlx_array_free(x);
@@ -495,7 +536,7 @@ pub const Adapter = struct {
             // cross-attention (queries attend to qwen context; rope k on ctx pos).
             const nc = try rmsNorm(x, b.norm_cross, ADAPTER_EPS, s);
             defer _ = mlx.mlx_array_free(nc);
-            const ca = try adapterAttn(&b.cross_attn, nc, ctx, cos_q, sin_q, cos_ctx, sin_ctx, s);
+            const ca = try adapterAttn(&b.cross_attn, nc, ctx, cos_q, sin_q, cos_ctx, sin_ctx, self.head_dim, s);
             defer _ = mlx.mlx_array_free(ca);
             const x2 = try add(x, ca, s);
             _ = mlx.mlx_array_free(x);
@@ -524,12 +565,12 @@ pub const Adapter = struct {
 
 /// One attention sub-layer. `xq` supplies queries, `xkv` the keys/values;
 /// (cos_q,sin_q) rope the queries, (cos_k,sin_k) rope the keys.
-fn adapterAttn(aw: *const AttnW, xq: mlx.mlx_array, xkv: mlx.mlx_array, cos_q: mlx.mlx_array, sin_q: mlx.mlx_array, cos_k: mlx.mlx_array, sin_k: mlx.mlx_array, s: S) !mlx.mlx_array {
+fn adapterAttn(aw: *const AttnW, xq: mlx.mlx_array, xkv: mlx.mlx_array, cos_q: mlx.mlx_array, sin_q: mlx.mlx_array, cos_k: mlx.mlx_array, sin_k: mlx.mlx_array, hd: u32, s: S) !mlx.mlx_array {
     const B: c_int = 1;
     const Mq: c_int = @intCast(mlx.getShape(xq)[1]);
     const Lk: c_int = @intCast(mlx.getShape(xkv)[1]);
     const H: c_int = @intCast(ADAPTER_HEADS);
-    const D: c_int = @intCast(ADAPTER_HEAD_DIM);
+    const D: c_int = @intCast(hd);
 
     // q = q_norm(q_proj(xq).view(B,Mq,H,D)) ; k similarly ; v = v_proj(xkv).
     const qp = try linearT(xq, aw.q_proj, null, s);
@@ -561,7 +602,7 @@ fn adapterAttn(aw: *const AttnW, xq: mlx.mlx_array, xkv: mlx.mlx_array, cos_q: m
     const v = try transpose(vv, &[_]c_int{ 0, 2, 1, 3 }, s);
     defer _ = mlx.mlx_array_free(v);
 
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(ADAPTER_HEAD_DIM)));
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const o = try sdpa(q, k, v, scale, s); // [B,H,Mq,D]
     defer _ = mlx.mlx_array_free(o);
     const ot = try transpose(o, &[_]c_int{ 0, 2, 1, 3 }, s); // [B,Mq,H,D]
@@ -598,11 +639,10 @@ fn loadAdapterBlock(w: *const Weights, a: std.mem.Allocator, i: usize, dt: mlx.m
     };
 }
 
-/// Build the rope cos table [1,1,S,64] on host (rotate-half / Llama convention:
-/// emb = cat(freqs, freqs); freqs[s,i] = s * theta^(-2i/64)).
-fn ropeCosSin(a: std.mem.Allocator, seq: usize, dt: mlx.mlx_dtype, want_cos: bool, s: S) !mlx.mlx_array {
-    const D = ADAPTER_HEAD_DIM;
-    const half = D / 2; // 32
+/// Build the rope cos table [1,1,S,head_dim] on host (rotate-half / Llama convention:
+/// emb = cat(freqs, freqs); freqs[s,i] = s * theta^(-2i/head_dim)).
+fn ropeCosSin(a: std.mem.Allocator, seq: usize, D: u32, dt: mlx.mlx_dtype, want_cos: bool, s: S) !mlx.mlx_array {
+    const half = D / 2;
     const buf = try a.alloc(f32, seq * D);
     defer a.free(buf);
     for (0..seq) |p| {
@@ -625,11 +665,11 @@ fn ropeCosSin(a: std.mem.Allocator, seq: usize, dt: mlx.mlx_dtype, want_cos: boo
     }
     return astype(arr, dt, s);
 }
-fn ropeCos(a: std.mem.Allocator, seq: usize, dt: mlx.mlx_dtype, s: S) !mlx.mlx_array {
-    return ropeCosSin(a, seq, dt, true, s);
+fn ropeCos(a: std.mem.Allocator, seq: usize, D: u32, dt: mlx.mlx_dtype, s: S) !mlx.mlx_array {
+    return ropeCosSin(a, seq, D, dt, true, s);
 }
-fn ropeSin(a: std.mem.Allocator, seq: usize, dt: mlx.mlx_dtype, s: S) !mlx.mlx_array {
-    return ropeCosSin(a, seq, dt, false, s);
+fn ropeSin(a: std.mem.Allocator, seq: usize, D: u32, dt: mlx.mlx_dtype, s: S) !mlx.mlx_array {
+    return ropeCosSin(a, seq, D, dt, false, s);
 }
 
 // ── Cosmos-Predict2 MiniTrainDIT (predict2.py) ─────────────────────────────
@@ -771,21 +811,32 @@ const DitBlockW = struct {
 };
 
 pub const Dit = struct {
-    x_embedder: mlx.mlx_array, // [2048, 68] pre-transposed [68,2048]
+    x_embedder: mlx.mlx_array, // [model_channels, patch_in] pre-transposed
     t_lin1: mlx.mlx_array,
     t_lin2: mlx.mlx_array,
     t_norm: mlx.mlx_array,
-    blocks: [28]DitBlockW,
+    blocks: []DitBlockW,
     final_adaln1: mlx.mlx_array,
     final_adaln2: mlx.mlx_array,
     final_lin: mlx.mlx_array,
     cfg: Config,
     dtype: mlx.mlx_dtype,
+    alloc: std.mem.Allocator,
 
     pub fn load(w: *const Weights, a: std.mem.Allocator, cfg: Config, dtype: mlx.mlx_dtype, s: S) !Dit {
+        // The tiny-geometry knobs a pack may name must still run this forward: the sincos buffer is [2048],
+        // the timestep embedding needs an even width, and rope3d's (h,w) bands vanish below head_dim 6.
+        if (cfg.num_heads == 0 or cfg.model_channels == 0 or cfg.model_channels > 2048 or
+            cfg.model_channels % 2 != 0 or cfg.model_channels % cfg.num_heads != 0 or
+            rope3dSplit(cfg.headDim()).dim_h == 0)
+        {
+            log.err("[anima] unsupported DiT geometry: channels {d}, heads {d}\n", .{ cfg.model_channels, cfg.num_heads });
+            return error.BadAnimaGeometry;
+        }
         var self: Dit = undefined;
         self.cfg = cfg;
         self.dtype = dtype;
+        self.alloc = a;
         self.x_embedder = try loadWKey(w, a, "{s}.x_embedder.proj.1.weight", .{ditPrefix(w)}, dtype, true, s);
         self.t_lin1 = try loadWKey(w, a, "{s}.t_embedder.1.linear_1.weight", .{ditPrefix(w)}, dtype, true, s);
         self.t_lin2 = try loadWKey(w, a, "{s}.t_embedder.1.linear_2.weight", .{ditPrefix(w)}, dtype, true, s);
@@ -793,13 +844,16 @@ pub const Dit = struct {
         self.final_adaln1 = try loadWKey(w, a, "{s}.final_layer.adaln_modulation.1.weight", .{ditPrefix(w)}, dtype, true, s);
         self.final_adaln2 = try loadWKey(w, a, "{s}.final_layer.adaln_modulation.2.weight", .{ditPrefix(w)}, dtype, true, s);
         self.final_lin = try loadWKey(w, a, "{s}.final_layer.linear.weight", .{ditPrefix(w)}, dtype, true, s);
-        for (0..28) |i| self.blocks[i] = try loadDitBlock(w, a, i, dtype, s);
+        self.blocks = try a.alloc(DitBlockW, cfg.num_blocks);
+        errdefer a.free(self.blocks);
+        for (0..cfg.num_blocks) |i| self.blocks[i] = try loadDitBlock(w, a, i, dtype, s);
         return self;
     }
 
     pub fn deinit(self: *Dit) void {
         for ([_]mlx.mlx_array{ self.x_embedder, self.t_lin1, self.t_lin2, self.t_norm, self.final_adaln1, self.final_adaln2, self.final_lin }) |x| _ = mlx.mlx_array_free(x);
-        for (&self.blocks) |*b| b.deinit();
+        for (self.blocks) |*b| b.deinit();
+        self.alloc.free(self.blocks);
     }
 
     /// Denoise one step. `latent` [1,16,1,H,W] (T=1), `timesteps` scalar [1],
@@ -862,7 +916,7 @@ pub const Dit = struct {
             _ = mlx.mlx_array_free(x);
             x = xf;
         }
-        for (&self.blocks) |*b| {
+        for (self.blocks) |*b| {
             const x1 = try ditBlock(b, x, temb, adaln, ctx, cos, sin, self.cfg, s);
             _ = mlx.mlx_array_free(x);
             x = x1;
@@ -1121,34 +1175,38 @@ fn loadDitBlock(w: *const Weights, a: std.mem.Allocator, i: usize, dt: mlx.mlx_d
     };
 }
 
-/// Attach every adapter in `stack` to its matching DiT linear (summed at
-/// forward time — see `lora.deltaSum`). Non-owning: `stack` must outlive the
-/// attach. Returns the number of (module, matched-adapter) attachments
-/// across the whole stack.
-///
-/// `lora.Arch.generic` (gen.zig's `setLoras`) means the LoRA file's own
-/// stored keys are matched VERBATIM — no alias table like krea2/flux2 have,
-/// because there is no established community Anima LoRA convention to build
-/// one from. Canonical names below are the checkpoint's own weight-key
-/// spelling (`model.diffusion_model.blocks.N.self_attn.q_proj.weight`, per
-/// `scripts/convert_anima_weights.py`'s source dump) with the
-/// `model.diffusion_model.` prefix and `.weight` suffix stripped — the
-/// choice any Anima-aware LoRA trainer is most likely to also make, since
-/// that's the model's own module path. Verified live against the real
-/// circlestone-labs/Anima turbo-v1.1 pack with a synthetic rank-2 adapter
-/// on `blocks.0.self_attn.q_proj`: attaches (1 module-attachment logged),
-/// a zero-B file is byte-transparent, a nonzero one changes the render —
-/// no PUBLISHED community Anima adapter to check key-naming against yet,
-/// though. If a published one's stored keys don't match this spelling,
-/// `setLoras` returns `error.LoraNoMatch` rather than silently attaching
-/// nothing.
+/// The DiT's own module path with the checkpoint's DiT prefix stripped (`blocks.{i}.{mod}`). A Cosmos/Kohya
+/// adapter keeps that prefix on its stored keys — `model.diffusion_model.` (turbo/aesthetic), the bare
+/// `diffusion_model.` (what comfy strips) or `net.` (base-v1.0). `lora.Arch.generic` matches a stored key
+/// verbatim, so each DiT module is looked up under all four spellings and the disjoint matches are unioned.
+const lora_prefixes = [_][]const u8{ "", "model.diffusion_model.", "diffusion_model.", "net." };
+
+/// Every `Ref` across `stack` whose stored module is `module` under any `lora_prefixes` spelling. A file uses one
+/// spelling throughout, so the per-prefix matches are disjoint and never double-count.
+fn collectRefs(stack: *const lora_mod.Stack, module: []const u8, scratch: *[lora_mod.MAX_LORAS]lora_mod.Ref, out: *[lora_mod.MAX_LORAS]lora_mod.Ref) []lora_mod.Ref {
+    var n: usize = 0;
+    var kbuf: [160]u8 = undefined;
+    for (lora_prefixes) |pfx| {
+        const key = if (pfx.len == 0) module else std.fmt.bufPrint(&kbuf, "{s}{s}", .{ pfx, module }) catch continue;
+        for (stack.findAll(key, scratch)) |r| {
+            if (n >= out.len) break;
+            out[n] = r;
+            n += 1;
+        }
+    }
+    return out[0..n];
+}
+
+/// Attach every adapter in `stack` to its matching DiT linear (summed at forward time — see `lora.deltaSum`).
+/// Non-owning: `stack` must outlive the attach. Returns the attachment count.
 pub fn attachLora(dit: *Dit, stack_arg: *const lora_mod.Stack) u32 {
     detachLora(dit);
     var matched: u32 = 0;
     var kbuf: [128]u8 = undefined;
     var rbuf: [lora_mod.MAX_LORAS]lora_mod.Ref = undefined;
+    var sbuf: [lora_mod.MAX_LORAS]lora_mod.Ref = undefined;
 
-    for (&dit.blocks, 0..) |*b, i| {
+    for (dit.blocks, 0..) |*b, i| {
         const mods = .{
             .{ "self_attn.q_proj", &b.self_attn.q_proj },
             .{ "self_attn.k_proj", &b.self_attn.k_proj },
@@ -1163,7 +1221,7 @@ pub fn attachLora(dit: *Dit, stack_arg: *const lora_mod.Stack) u32 {
         };
         inline for (mods) |m| {
             const key = std.fmt.bufPrint(&kbuf, "blocks.{d}.{s}", .{ i, m[0] }) catch "";
-            const refs = stack_arg.findAll(key, &rbuf);
+            const refs = collectRefs(stack_arg, key, &sbuf, &rbuf);
             if (refs.len > 0) {
                 m[1].setLoraRefs(refs);
                 matched += @intCast(refs.len);
@@ -1174,7 +1232,7 @@ pub fn attachLora(dit: *Dit, stack_arg: *const lora_mod.Stack) u32 {
 }
 
 pub fn detachLora(dit: *Dit) void {
-    for (&dit.blocks) |*b| {
+    for (dit.blocks) |*b| {
         inline for (.{
             &b.self_attn.q_proj,  &b.self_attn.k_proj,  &b.self_attn.v_proj,  &b.self_attn.output_proj,
             &b.cross_attn.q_proj, &b.cross_attn.k_proj, &b.cross_attn.v_proj, &b.cross_attn.output_proj,
@@ -1778,11 +1836,7 @@ fn loadVaeAttn(w: *const Weights, a: std.mem.Allocator, pfx: []const u8, dt: mlx
 // embedding, final model.norm. Output = last hidden states (the DiT/adapter's
 // conditioning source). Weights under `model.*`.
 
-const TE_LAYERS: u32 = 28;
-const TE_HIDDEN: u32 = 1024;
 const TE_HEADS: u32 = 16;
-const TE_KV_HEADS: u32 = 8;
-const TE_HEAD_DIM: u32 = 128;
 const TE_THETA: f32 = 1000000.0;
 const TE_EPS: f32 = 1e-6;
 
@@ -1837,42 +1891,54 @@ const TeLayerW = struct {
 };
 
 pub const TextEncoder = struct {
-    embed: mlx.mlx_array, // [vocab, 1024]
-    layers: [TE_LAYERS]TeLayerW,
+    embed: mlx.mlx_array, // [vocab, hidden]
+    layers: []TeLayerW,
     norm: mlx.mlx_array,
     dtype: mlx.mlx_dtype,
+    head_dim: u32, // q_proj rows / TE_HEADS (128 for Qwen3-0.6B)
+    kv_heads: u32, // k_proj rows / head_dim (8)
+    alloc: std.mem.Allocator,
 
     pub fn load(w: *const Weights, a: std.mem.Allocator, dtype: mlx.mlx_dtype, s: S) !TextEncoder {
         var self: TextEncoder = undefined;
         self.dtype = dtype;
+        self.alloc = a;
+        const layers = try countLayerRun(w, "model.layers.");
+        const q_raw = w.get("model.layers.0.self_attn.q_proj.weight") orelse return error.MissingAnimaWeight;
+        self.head_dim = try headDimOf(@intCast(mlx.getShape(q_raw)[0]), TE_HEADS, "text encoder");
+        const k_raw = w.get("model.layers.0.self_attn.k_proj.weight") orelse return error.MissingAnimaWeight;
+        self.kv_heads = try headDimOf(@intCast(mlx.getShape(k_raw)[0]), self.head_dim, "text encoder kv");
         self.embed = try loadWKey(w, a, "model.embed_tokens.weight", .{}, dtype, false, s);
         self.norm = try loadWKey(w, a, "model.norm.weight", .{}, dtype, false, s);
-        for (0..TE_LAYERS) |i| self.layers[i] = try loadTeLayer(w, a, i, dtype, s);
+        self.layers = try a.alloc(TeLayerW, layers);
+        errdefer a.free(self.layers);
+        for (0..layers) |i| self.layers[i] = try loadTeLayer(w, a, i, dtype, s);
         return self;
     }
     pub fn deinit(self: *TextEncoder) void {
         _ = mlx.mlx_array_free(self.embed);
         _ = mlx.mlx_array_free(self.norm);
-        for (&self.layers) |*l| l.deinit();
+        for (self.layers) |*l| l.deinit();
+        self.alloc.free(self.layers);
     }
 
-    /// Encode `ids` [1,L] (int) → last hidden states [1,L,1024] in dtype.
+    /// Encode `ids` [1,L] (int) → last hidden states [1,L,hidden] in dtype.
     pub fn forward(self: *const TextEncoder, ids: mlx.mlx_array, a: std.mem.Allocator, s: S) !mlx.mlx_array {
         const L: usize = @intCast(mlx.getShape(ids)[mlx.getShape(ids).len - 1]);
-        var x = try takeRows(self.embed, ids, s); // [1,L,1024]
+        var x = try takeRows(self.embed, ids, s); // [1,L,hidden]
         errdefer _ = mlx.mlx_array_free(x);
         {
             const xc = try astype(x, self.dtype, s);
             _ = mlx.mlx_array_free(x);
             x = xc;
         }
-        const cos = try teRopeTable(a, L, self.dtype, true, s);
+        const cos = try teRopeTable(a, L, self.head_dim, self.dtype, true, s);
         defer _ = mlx.mlx_array_free(cos);
-        const sin = try teRopeTable(a, L, self.dtype, false, s);
+        const sin = try teRopeTable(a, L, self.head_dim, self.dtype, false, s);
         defer _ = mlx.mlx_array_free(sin);
 
-        for (&self.layers) |*l| {
-            const x1 = try teLayer(l, x, cos, sin, s);
+        for (self.layers) |*l| {
+            const x1 = try teLayer(l, x, cos, sin, self.head_dim, self.kv_heads, s);
             _ = mlx.mlx_array_free(x);
             x = x1;
         }
@@ -1882,12 +1948,12 @@ pub const TextEncoder = struct {
     }
 };
 
-fn teLayer(l: *const TeLayerW, x: mlx.mlx_array, cos: mlx.mlx_array, sin: mlx.mlx_array, s: S) !mlx.mlx_array {
+fn teLayer(l: *const TeLayerW, x: mlx.mlx_array, cos: mlx.mlx_array, sin: mlx.mlx_array, hd: u32, kv: u32, s: S) !mlx.mlx_array {
     const B: c_int = 1;
     const L: c_int = @intCast(mlx.getShape(x)[1]);
     const H: c_int = @intCast(TE_HEADS);
-    const KV: c_int = @intCast(TE_KV_HEADS);
-    const D: c_int = @intCast(TE_HEAD_DIM);
+    const KV: c_int = @intCast(kv);
+    const D: c_int = @intCast(hd);
 
     // attention
     const hn = try rmsNorm(x, l.input_ln, TE_EPS, s);
@@ -1905,9 +1971,9 @@ fn teLayer(l: *const TeLayerW, x: mlx.mlx_array, cos: mlx.mlx_array, sin: mlx.ml
 
     const kp = try matmul(hn, l.k_proj, s);
     defer _ = mlx.mlx_array_free(kp);
-    const kv = try reshape(kp, &[_]c_int{ B, L, KV, D }, s);
-    defer _ = mlx.mlx_array_free(kv);
-    const kn = try rmsNorm(kv, l.k_norm, TE_EPS, s);
+    const kvv = try reshape(kp, &[_]c_int{ B, L, KV, D }, s);
+    defer _ = mlx.mlx_array_free(kvv);
+    const kn = try rmsNorm(kvv, l.k_norm, TE_EPS, s);
     defer _ = mlx.mlx_array_free(kn);
     const kt = try transpose(kn, &[_]c_int{ 0, 2, 1, 3 }, s);
     defer _ = mlx.mlx_array_free(kt);
@@ -1931,7 +1997,7 @@ fn teLayer(l: *const TeLayerW, x: mlx.mlx_array, cos: mlx.mlx_array, sin: mlx.ml
     defer _ = mlx.mlx_array_free(vg);
     // Manual causal attention (mlx fast-sdpa "causal" mode aborts on these
     // shapes here): scores = softmax(q·kᵀ·scale + causal_mask)·v.
-    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(TE_HEAD_DIM)));
+    const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(hd)));
     const ktA = try transpose(kg, &[_]c_int{ 0, 1, 3, 2 }, s); // [1,16,D,L]
     defer _ = mlx.mlx_array_free(ktA);
     const scores0 = try matmul(q, ktA, s); // [1,16,L,L]
@@ -1994,10 +2060,9 @@ fn loadTeLayer(w: *const Weights, a: std.mem.Allocator, i: usize, dt: mlx.mlx_dt
     };
 }
 
-/// Qwen3 rope cos/sin table [1,1,L,128] (theta 1e6, rotate-half, duplicated).
-fn teRopeTable(a: std.mem.Allocator, L: usize, dt: mlx.mlx_dtype, want_cos: bool, s: S) !mlx.mlx_array {
-    const D = TE_HEAD_DIM;
-    const half = D / 2; // 64
+/// Qwen3 rope cos/sin table [1,1,L,head_dim] (theta 1e6, rotate-half, duplicated).
+fn teRopeTable(a: std.mem.Allocator, L: usize, D: u32, dt: mlx.mlx_dtype, want_cos: bool, s: S) !mlx.mlx_array {
+    const half = D / 2;
     const buf = try a.alloc(f32, L * D);
     defer a.free(buf);
     for (0..L) |p| {
@@ -2073,23 +2138,43 @@ fn jsonToF32(v: std.json.Value, default: f32) f32 {
     };
 }
 
-fn parseRecommended(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) RecommendedSampling {
-    var out = RecommendedSampling{};
-    const path = std.fmt.allocPrint(allocator, "{s}/config.json", .{model_dir}) catch return out;
-    defer allocator.free(path);
-    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return out;
+/// A pack's config.json parsed into `a`, or null when absent / not a JSON object. Only the numeric fields are
+/// read by callers (their values are inline, not borrowed from the read buffer).
+fn readConfigJson(a: std.mem.Allocator, io: std.Io, model_dir: []const u8) ?std.json.ObjectMap {
+    const path = std.fmt.allocPrint(a, "{s}/config.json", .{model_dir}) catch return null;
+    const file = std.Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
     defer file.close(io);
     var rbuf: [4096]u8 = undefined;
     var rs = file.reader(io, &rbuf);
-    const content = rs.interface.allocRemaining(allocator, .limited(1024 * 1024)) catch return out;
-    defer allocator.free(content);
+    const content = rs.interface.allocRemaining(a, .limited(1024 * 1024)) catch return null;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, content, .{}) catch return null;
+    return switch (parsed) { .object => |o| o, else => null };
+}
+
+fn parseRecommended(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) RecommendedSampling {
+    var out = RecommendedSampling{};
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), content, .{}) catch return out;
-    if (parsed != .object) return out;
-    if (parsed.object.get("recommended_steps")) |v| out.steps = jsonToU32(v, out.steps);
-    if (parsed.object.get("recommended_cfg")) |v| out.cfg = jsonToF32(v, out.cfg);
+    const obj = readConfigJson(arena.allocator(), io, model_dir) orelse return out;
+    if (obj.get("recommended_steps")) |v| out.steps = jsonToU32(v, out.steps);
+    if (obj.get("recommended_cfg")) |v| out.cfg = jsonToF32(v, out.cfg);
     return out;
+}
+
+/// The DiT geometry a pack may name under config.json's `"dit"` object — keys the converter never writes, so a
+/// real pack keeps the 2B defaults: `model_channels` (the DiT width), `num_heads`, `num_blocks` and
+/// `crossattn_emb_channels` (the adapter's output width). Any absent key keeps today's constant.
+fn ditConfig(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) Config {
+    var cfg = Config{};
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const obj = readConfigJson(arena.allocator(), io, model_dir) orelse return cfg;
+    const d = switch (obj.get("dit") orelse return cfg) { .object => |o| o, else => return cfg };
+    if (d.get("model_channels")) |v| cfg.model_channels = jsonToU32(v, cfg.model_channels);
+    if (d.get("num_heads")) |v| cfg.num_heads = jsonToU32(v, cfg.num_heads);
+    if (d.get("num_blocks")) |v| cfg.num_blocks = jsonToU32(v, cfg.num_blocks);
+    if (d.get("crossattn_emb_channels")) |v| cfg.crossattn_emb_channels = jsonToU32(v, cfg.crossattn_emb_channels);
+    return cfg;
 }
 
 /// Build an owned `[1, ids.len]` int32 mlx array from host token ids.
@@ -2246,22 +2331,19 @@ pub const Engine = struct {
     t5_tok: t5_tok_mod.T5Tokenizer,
     recommended: RecommendedSampling,
 
-    pub fn load(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8) !*Engine {
+    /// Every array lives and runs on `s`, the host's inference-thread stream (as every other media backend's):
+    /// never re-fetch a stream mid-pipeline — `mlx.gpuStream()`'s cached `noGpuBackend()` check once handed back a
+    /// CPU stream here, which then hit "force_fused=True but no fused kernel is available" on `sdpa`.
+    pub fn loadOn(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, s: S) !*Engine {
         const self = try allocator.create(Engine);
         errdefer allocator.destroy(self);
-        // Matches flux/krea/mage_flow: a stream created directly at load time
-        // and threaded through everywhere, never re-fetched via
-        // `mlx.gpuStream()` mid-pipeline (its cached `noGpuBackend()` check
-        // returned a CPU stream here, which then hit
-        // "force_fused=True but no fused kernel is available" on `sdpa`).
-        const s = mlx.mlx_default_gpu_stream_new();
         const dtype: mlx.mlx_dtype = .float32; // see the module-doc note above.
 
         const dit_path = try std.fmt.allocPrint(allocator, "{s}/transformer.safetensors", .{model_dir});
         defer allocator.free(dit_path);
         var w_dit = try model_mod.loadWeightsSingleFile(allocator, dit_path);
         defer w_dit.deinit();
-        self.dit = try Dit.load(&w_dit, allocator, .{}, dtype, s);
+        self.dit = try Dit.load(&w_dit, allocator, ditConfig(io, allocator, model_dir), dtype, s);
         errdefer self.dit.deinit();
         self.adapter = try Adapter.load(&w_dit, allocator, dtype, s);
         errdefer self.adapter.deinit();
@@ -2445,11 +2527,6 @@ pub const Engine = struct {
         return toUnitRgb(rgb, s);
     }
 
-    pub fn generatePng(self: *Engine, allocator: std.mem.Allocator, prompt: []const u8, width: u32, height: u32, seed: u64, steps: u32, cfg: f32, progress: ?sse.Progress) ![]u8 {
-        const img = try self.generateImage(allocator, prompt, width, height, seed, steps, cfg, progress);
-        defer _ = mlx.mlx_array_free(img);
-        return krea.imageToPng(allocator, img, self.s);
-    }
 };
 
 // ── Tests ──
@@ -2513,11 +2590,12 @@ test "anima: CONST calculate_denoised / noise_scaling / cfg combine" {
 // one step keeps this cheap enough to run alongside the fixture parity tests.
 //   ANIMA_MODEL_DIR=<pack dir produced by scripts/convert_anima_weights.py>
 test "anima: GenOpts.negative_prompt changes the CFG uncond branch" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dir = std.mem.span(std.c.getenv("ANIMA_MODEL_DIR") orelse return error.SkipZigTest);
     const a = testing.allocator;
     const io = std.Io.Threaded.global_single_threaded.io();
 
-    const engine = try Engine.load(io, a, dir);
+    const engine = try Engine.loadOn(io, a, dir, mlx.mlx_default_gpu_stream_new());
     defer engine.deinit();
 
     const prompt = "a red apple on a wooden table";
@@ -2594,6 +2672,7 @@ fn cosineSim(a: std.mem.Allocator, x: mlx.mlx_array, y: mlx.mlx_array, s: S) !f6
 //   ANIMA_DIT=<anima-*.safetensors>  ANIMA_ADAPTER_FIXTURE=<fixture.safetensors>
 // Fixture produced by tests/dump_anima_fixtures.py.
 test "anima: LLMAdapter parity vs reference fixture" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dit_path = std.mem.span(std.c.getenv("ANIMA_DIT") orelse return error.SkipZigTest);
     const fix_path = std.mem.span(std.c.getenv("ANIMA_ADAPTER_FIXTURE") orelse return error.SkipZigTest);
     const a = testing.allocator;
@@ -2623,6 +2702,7 @@ test "anima: LLMAdapter parity vs reference fixture" {
 //   ANIMA_DIT=<anima-*.safetensors>  ANIMA_DIT_FIXTURE=<fixture.safetensors>
 // Fixture produced by tests/dump_anima_dit_fixtures.py.
 test "anima: MiniTrainDIT parity vs reference fixture" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const dit_path = std.mem.span(std.c.getenv("ANIMA_DIT") orelse return error.SkipZigTest);
     const fix_path = std.mem.span(std.c.getenv("ANIMA_DIT_FIXTURE") orelse return error.SkipZigTest);
     const a = testing.allocator;
@@ -2652,6 +2732,7 @@ test "anima: MiniTrainDIT parity vs reference fixture" {
 //   ANIMA_VAE=<qwen_image_vae.safetensors>  ANIMA_VAE_FIXTURE=<fixture.safetensors>
 // Fixture produced by tests/dump_anima_vae_fixtures.py.
 test "anima: Qwen-Image VAE decode parity vs reference fixture" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const vae_path = std.mem.span(std.c.getenv("ANIMA_VAE") orelse return error.SkipZigTest);
     const fix_path = std.mem.span(std.c.getenv("ANIMA_VAE_FIXTURE") orelse return error.SkipZigTest);
     const a = testing.allocator;
@@ -2685,6 +2766,7 @@ test "anima: Qwen-Image VAE decode parity vs reference fixture" {
 // compared, not the post-`wan21ProcessIn` value, so a channel-stat mismatch
 // can't hide a real encoder bug behind normalization.
 test "anima: Qwen-Image VAE encode parity vs reference fixture" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const vae_path = std.mem.span(std.c.getenv("ANIMA_VAE") orelse return error.SkipZigTest);
     const fix_path = std.mem.span(std.c.getenv("ANIMA_VAE_ENC_FIXTURE") orelse return error.SkipZigTest);
     const a = testing.allocator;
@@ -2730,6 +2812,7 @@ test "anima: Qwen-Image VAE encode parity vs reference fixture" {
 //   ANIMA_TE=<qwen_3_06b_base.safetensors>  ANIMA_TE_FIXTURE=<fixture.safetensors>
 // Fixture produced by tests/dump_anima_te_fixtures.py.
 test "anima: Qwen3-0.6B text encoder parity vs reference fixture" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const te_path = std.mem.span(std.c.getenv("ANIMA_TE") orelse return error.SkipZigTest);
     const fix_path = std.mem.span(std.c.getenv("ANIMA_TE_FIXTURE") orelse return error.SkipZigTest);
     const a = testing.allocator;
