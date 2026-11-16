@@ -1,8 +1,8 @@
 class MlxServe < Formula
   desc "Native LLM server for Apple Silicon with OpenAI & Anthropic compatible APIs"
   homepage "https://github.com/ddalcu/mlx-serve"
-  version "26.10.3"
-  sha256 "d1781c89c206f0d077d6d1abbcab43aa9ec65280202c83eac908f957956b652b"
+  version "26.11.2"
+  sha256 "550561d8bee59c40163da5e356d107fc290544c5f5d07d5add9943571b6930b5"
   url "https://github.com/ddalcu/mlx-serve/releases/download/v#{version}/mlx-serve-bin-macos-arm64.tar.gz"
 
   depends_on macos: :sonoma

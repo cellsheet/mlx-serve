@@ -172,6 +172,7 @@ class DownloadManager: ObservableObject {
     ///   convention; live: `DeepSeek-V4-Flash-MTP-Q4K-Q8_0-F32.gguf` in
     ///   antirez/deepseek-v4-gguf). Not loadable as a chat model — it's a
     ///   dependency of the main quant, downloaded alongside it.
+    /// - `*-Vision.gguf` — DeepSeek-V4.1's DS4 vision tower, loaded beside the set.
     ///
     /// This has to be exhaustive because discovery lists EVERY quant in a folder
     /// as a separately selectable model — anything not filtered here becomes a
@@ -187,8 +188,10 @@ class DownloadManager: ObservableObject {
         // server-side, never a servable chat quant.
         return lower.hasPrefix("mmproj") || lower.contains("tokenizer")
             || lower.hasPrefix("mtp-") // llama.cpp's head-only `convert --mtp` export
+            || lower.hasPrefix("dspark-") // Unsloth's DeepSeek-V4.1 stage bundle
             || lower.contains("-mtp-") || lower.contains("-mtp.")
             || lower.contains("-dspark-") || lower.contains("-dspark.")
+            || lower.hasSuffix("-vision.gguf") // DeepSeek-V4.1's DS4 vision tower beside the set
     }
 
     /// Retained for the mmproj-specific call sites (the Swift mirror of the
@@ -286,6 +289,7 @@ class DownloadManager: ObservableObject {
             } else if !selection.recursive {
                 guard !path.contains("/") || path.hasPrefix("mtp/") || path.hasPrefix(DrafterGems.packFolder + "/")
                     || path.hasPrefix("engram/") || path.hasPrefix("tensors/") || path == "optiq/mtp.safetensors"
+                    || path.hasPrefix("audio_tokenizer/")   // a model that speaks: its speech codec (LFM3-Audio, Omni)
                     || indexedShards.contains(path) else { return nil }
             }
             let ext = (path as NSString).pathExtension.lowercased()
@@ -339,7 +343,7 @@ class DownloadManager: ObservableObject {
     /// root markers made its complete 8.9 GB download read as absent forever
     /// (the Kokoro-vs-`tts()` bug: the pane offers Download, the click reverts).
     /// The server has the same problem and solves it the same way — it
-    /// classifies that repo from the DiT's weight NAMES (`peekMfluxFlux2`), not
+    /// classifies that repo from the DiT's weight NAMES (the flux2 plugin's `claims`), not
     /// from a root file.
     nonisolated static func holdsWeightLayout(_ dir: String) -> Bool {
         let fm = FileManager.default
@@ -362,7 +366,7 @@ class DownloadManager: ObservableObject {
     nonisolated static func requiredMediaMarker(modelType: String) -> String? {
         switch modelType {
         case "AudioVideo": return "connector.safetensors"
-        case "minimax_h3": return "transformer.safetensors"
+        case "minimax_h3", "minimax_h3_image": return "transformer.safetensors"
         case "minimax_music3": return "vocoder.safetensors"
         case "yue2": return "vae.safetensors"
         case "acestep": return "text_encoder/model.safetensors"
@@ -370,6 +374,7 @@ class DownloadManager: ObservableObject {
         case "moss_image": return "vae/diffusion_pytorch_model.safetensors"
         case "trellis2": return "microsoft/TRELLIS-image-large/ckpts/ss_dec_conv3d_16l8_fp16.safetensors"
         case "pixal3d": return "ckpts/tex_dec_next_dc_f16c32_fp16.safetensors"
+        case "idol": return "vae/model.safetensors"
         default: return nil
         }
     }
@@ -386,12 +391,12 @@ class DownloadManager: ObservableObject {
     }
 
     /// Laya typed-decision checkpoints ship no root config.json; these two
-    /// files identify one. Twin of `model_discovery.peekLayaCheckpoint`.
+    /// files identify one. Twin of the laya plugin's `claims`.
     nonisolated static let layaMarkers = ["rl_agent_config.json", "encoder/config.json"]
 
     /// The model_type a marker file decides, or nil. Laya has no root config.json;
     /// a Kev pack's names its Qwen trunk, so `kev_config.json` wins. Twin of
-    /// `model_discovery.peekKevPack`.
+    /// the kev plugin's `claims`.
     nonisolated static func markerModelType(inDir dir: String) -> String? {
         let fm = FileManager.default
         if fm.fileExists(atPath: (dir as NSString).appendingPathComponent("joint_head_config.json")) { return "clef" }
@@ -401,6 +406,7 @@ class DownloadManager: ObservableObject {
         if fm.fileExists(atPath: (dir as NSString).appendingPathComponent("kev_config.json")) { return "kev" }
         if isD1Config(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "d1" }
         if isStableAudio3Config(atPath: (dir as NSString).appendingPathComponent("model_config.json")) { return "stable_audio3" }
+        if isIdolConfig(atPath: (dir as NSString).appendingPathComponent("config.json")) { return "idol" }
         if isPixal3dPipeline(inDir: dir) { return "pixal3d" }
         if isTrellis2Pipeline(atPath: (dir as NSString).appendingPathComponent("pipeline.json")) { return "trellis2" }
         if qwen3AsrThinker(dir) == "qwen3_forced_aligner" { return "qwen3_forced_aligner" }
@@ -408,12 +414,20 @@ class DownloadManager: ObservableObject {
     }
 
     /// A D1 decision checkpoint (LiquidAI/d1-3B): its LFM2-VL config's `auto_map` names the card's own class,
-    /// which is what tells it from a chat LFM2.5-VL. Twin of `model_discovery.isD1Root`.
+    /// which is what tells it from a chat LFM2.5-VL. Twin of the d1 plugin's `claims`.
     nonisolated static func isD1Config(atPath path: String) -> Bool {
         guard let data = FileManager.default.contents(atPath: path),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let map = cfg["auto_map"] as? [String: Any] else { return false }
         return map["AutoModel"] as? String == "modeling_d1.D1Model"
+    }
+
+    /// speridlabs' Idol release: its config.json has no `model_type`, its denoiser's class name tells it. Twin of the
+    /// idol plugin's `claims`.
+    nonisolated static func isIdolConfig(atPath path: String) -> Bool {
+        guard let data = FileManager.default.contents(atPath: path),
+              let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return (cfg["denoiser"] as? [String: Any])?["name"] as? String == "LatentSeqMMFlowModel"
     }
 
     /// Microsoft's TRELLIS.2 image-to-3D pack: no root config.json, its `pipeline.json` names the pipeline.
@@ -440,7 +454,7 @@ class DownloadManager: ObservableObject {
 
     /// A stable-audio-tools inpainting model conditioned on T5Gemma: the
     /// Stable Audio 3 family as Stability publishes it. Twin of
-    /// `model_discovery.peekStableAudio3Config`.
+    /// the stable_audio3 plugin's `claims`.
     nonisolated static func isStableAudio3Config(atPath path: String) -> Bool {
         guard let data = FileManager.default.contents(atPath: path),
               let cfg = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -810,7 +824,7 @@ class DownloadManager: ObservableObject {
             // returns `mtp` as a bare directory entry and the file filter skips
             // it, silently dropping the sidecar (and the model's spec-decode
             // speedup). `selectNeededFiles` keeps top-level files + mtp/ only.
-            let listURL = URL(string: "https://huggingface.co/api/models/\(repoId)/tree/main?recursive=true")!
+            let listURL = Self.hubURL("/api/models/\(repoId)/tree/main?recursive=true")!
             let (listData, _) = try await DownloadSession.shared.data(for: Self.hfApiRequest(listURL))
             guard let files = try JSONSerialization.jsonObject(with: listData) as? [[String: Any]] else {
                 throw URLError(.cannotParseResponse)
@@ -821,7 +835,7 @@ class DownloadManager: ObservableObject {
             // Unreadable = the old allowlist alone.
             var indexed: Set<String> = []
             if files.contains(where: { ($0["path"] as? String) == "model.safetensors.index.json" }),
-               let indexURL = URL(string: "https://huggingface.co/\(repoId)/resolve/main/model.safetensors.index.json"),
+               let indexURL = Self.hubURL("/\(repoId)/resolve/main/model.safetensors.index.json"),
                let (indexData, _) = try? await DownloadSession.shared.data(for: Self.hfApiRequest(indexURL)) {
                 indexed = Self.indexedShardNames(fromIndexData: indexData) ?? []
             }
@@ -878,7 +892,7 @@ class DownloadManager: ObservableObject {
                 downloads[repoId]?.bytesPerSecond = 0
                 downloads[repoId]?.statusText = "\(filePath) (\(sizeStr))"
 
-                let fileURL = URL(string: "https://huggingface.co/\(repoId)/resolve/main/\(filePath)")!
+                let fileURL = Self.hubURL("/\(repoId)/resolve/main/\(filePath)")!
                 let maxRetries = 20
 
                 for attempt in 0..<maxRetries {
@@ -954,7 +968,7 @@ class DownloadManager: ObservableObject {
     /// download path reassembles a sharded quant from its ordered shard list.
     /// Sidecars (mmproj/tokenizer) are dropped. Empty on error.
     func listGgufFiles(repoId: String) async -> [String] {
-        guard let url = URL(string: "https://huggingface.co/api/models/\(repoId)/tree/main?recursive=true") else { return [] }
+        guard let url = Self.hubURL("/api/models/\(repoId)/tree/main?recursive=true") else { return [] }
         guard let (data, response) = try? await DownloadSession.shared.data(for: Self.hfApiRequest(url)),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               let files = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
@@ -968,6 +982,7 @@ class DownloadManager: ObservableObject {
     /// runs after the inner work returns (whether completion, failure, or
     /// cancellation) so the caller can refresh model lists exactly once.
     func start(repoId: String, onFinish: @escaping @MainActor () -> Void) {
+        lastRequest[repoId] = .repo
         activeTasks[repoId]?.cancel()
         let task = Task { @MainActor [weak self] in
             await self?.download(repoId: repoId)
@@ -978,6 +993,23 @@ class DownloadManager: ObservableObject {
             onFinish()
         }
         activeTasks[repoId] = task
+    }
+
+    /// What a repo's last transfer was started for, so Resume or Retry on its row asks for the same files: a
+    /// GGUF repo's quant, an MLX shelf's variant, a bundle's component selection. The whole-repo request finds
+    /// nothing in a shelf.
+    enum TransferRequest { case repo, gguf(GgufQuant), mlxVariant(MlxVariant), bundle(MediaBundle) }
+    private var lastRequest: [String: TransferRequest] = [:]
+
+    /// Start `repoId` again the way it was last started (`lastRequest`); a repo never started here takes the
+    /// whole-repo request.
+    func retry(repoId: String, onFinish: @escaping @MainActor () -> Void) {
+        switch lastRequest[repoId] {
+        case .gguf(let quant): startGguf(repoId: repoId, quant: quant, onFinish: onFinish)
+        case .mlxVariant(let variant): startMlxVariant(repoId: repoId, variant: variant, onFinish: onFinish)
+        case .bundle(let bundle): startBundle(bundle, onFinish: onFinish)
+        case .repo, nil: start(repoId: repoId, onFinish: onFinish)
+        }
     }
 
     // MARK: - Speculation gems (the Model Settings socket)
@@ -1301,7 +1333,10 @@ class DownloadManager: ObservableObject {
     /// disk). `onFinish` runs once after the last component settles. Stops the
     /// bundle if a component fails.
     func startBundle(_ bundle: MediaBundle, onFinish: @escaping @MainActor () -> Void) {
-        for comp in bundle.components { mediaBundleRepos.insert(comp.repo) }
+        for comp in bundle.components {
+            mediaBundleRepos.insert(comp.repo)
+            lastRequest[comp.repo] = .bundle(bundle)
+        }
         activeTasks[bundle.id]?.cancel()
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1399,6 +1434,7 @@ class DownloadManager: ObservableObject {
     /// whole-folder wipe would delete them as collateral for cancelling a
     /// second download.
     func startGguf(repoId: String, quant: GgufQuant, onFinish: @escaping @MainActor () -> Void) {
+        lastRequest[repoId] = .gguf(quant)
         activeTasks[repoId]?.cancel()
         // Scope cancellation to this quant up front; the task augments the list
         // with the MTP dependency once it's resolved from the repo tree.
@@ -1434,7 +1470,7 @@ class DownloadManager: ObservableObject {
     /// Fetch the repo's full tree (NO sidecar filter — the MTP head is filtered
     /// out of the selectable-quant lists) and return the MTP draft-head path.
     private func repoMtpSidecar(repoId: String) async -> String? {
-        guard let url = URL(string: "https://huggingface.co/api/models/\(repoId)/tree/main?recursive=true") else { return nil }
+        guard let url = Self.hubURL("/api/models/\(repoId)/tree/main?recursive=true") else { return nil }
         guard let (data, response) = try? await DownloadSession.shared.data(for: Self.hfApiRequest(url)),
               let http = response as? HTTPURLResponse, http.statusCode == 200,
               let entries = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return nil }
@@ -1461,6 +1497,7 @@ class DownloadManager: ObservableObject {
     /// the generic whole-folder wipe would be aimed at the parent repo, which
     /// holds nothing, leaving the interrupted variant behind.
     func startMlxVariant(repoId: String, variant: MlxVariant, onFinish: @escaping @MainActor () -> Void) {
+        lastRequest[repoId] = .mlxVariant(variant)
         activeTasks[repoId]?.cancel()
         let dest = MlxVariantScan.localRepoId(repoId: repoId, folder: variant.folder)
         activeVariantDest[repoId] = dest
@@ -1792,7 +1829,7 @@ class DownloadManager: ObservableObject {
             .split(separator: "/", omittingEmptySubsequences: false)
             .map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? String($0) }
             .joined(separator: "/")
-        return URL(string: "https://huggingface.co/\(repoId)/resolve/main/\(encoded)")!
+        return Self.hubURL("/\(repoId)/resolve/main/\(encoded)")!
     }
 
     private func presentFailureAlert(repoId: String, message: String) {
@@ -1827,7 +1864,7 @@ class DownloadManager: ObservableObject {
             partialPath: partialPath,
             fileSize: fileSize,
             session: DownloadSession.shared,
-            headers: Self.hfHeaders(),
+            headers: Self.hfHeaders(for: url),
             connections: DownloadChunking.configuredConnections()
         )
         downloader.onProgress = { [weak self] fileBytesTotal, speed in
@@ -2055,7 +2092,7 @@ class DownloadManager: ObservableObject {
         guard let data = fm.contents(atPath: (dir as NSString).appendingPathComponent("model.safetensors.index.json")),
               let text = String(data: data, encoding: .utf8) else { return false }
         return ["\"mtp.fc.weight\"", "\"language_model.mtp.fc.weight\"", "\"mtp.eh_proj.weight\"",
-                "\"language_model.mtp.eh_proj.weight\"", "\"language_model.mtp.fc_hidden.weight\""]
+                "\"language_model.mtp.eh_proj.weight\"", "\"language_model.mtp.fc_hidden.weight\"", "\"mtp.fc_hidden.weight\""]
             .contains { text.contains($0) }
     }
 
@@ -2187,7 +2224,12 @@ class DownloadManager: ObservableObject {
             out.append(contentsOf: Self.dualLayoutModels(atRoot: root, idPrefix: "custom:", source: .custom))
         }
 
-        return Self.markingInFlight(out, activeDirs: inputs.inFlightDirs)
+        var seenPaths = Set<String>()
+        let unique = out.filter {
+            seenPaths.insert(URL(fileURLWithPath: $0.path).resolvingSymlinksInPath().standardizedFileURL.path).inserted
+        }
+
+        return Self.markingInFlight(unique, activeDirs: inputs.inFlightDirs)
             // By label, not name: sibling quants of one repo share a name, and a
             // name-only sort leaves their relative order at the mercy of the
             // filesystem.
@@ -2517,12 +2559,38 @@ class DownloadManager: ObservableObject {
         return ["Authorization": "Bearer \(token)"]
     }
 
+    nonisolated static let defaultHub = "https://huggingface.co"
+
+    /// The hub downloads come from, no trailing slash: `HF_ENDPOINT` (a mirror such as https://hf-mirror.com), else
+    /// huggingface.co. The Zig CLI's rule (`sdk/util/hub.zig`): a value that is not an http(s) URL with a host is
+    /// ignored, because the token rides every request to it.
+    nonisolated static func hubBase(environment: [String: String] = LoginShellEnv.huggingFaceEnvironment()) -> String {
+        var raw = (environment["HF_ENDPOINT"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        while raw.hasSuffix("/") { raw.removeLast() }
+        guard let url = URL(string: raw), let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http",
+              let host = url.host, !host.isEmpty else { return defaultHub }
+        return raw
+    }
+
+    /// `path` (starting with `/`) on the hub.
+    nonisolated static func hubURL(_ path: String, environment: [String: String] = LoginShellEnv.huggingFaceEnvironment()) -> URL? {
+        URL(string: hubBase(environment: environment) + path)
+    }
+
+    /// The token's headers for `url`, only when it is on the hub: nothing else is sent it.
+    nonisolated static func hfHeaders(for url: URL, environment: [String: String] = LoginShellEnv.huggingFaceEnvironment(),
+                                      home: String = NSHomeDirectory()) -> [String: String] {
+        guard let hub = URL(string: hubBase(environment: environment)),
+              url.host?.lowercased() == hub.host?.lowercased(), url.port == hub.port else { return [:] }
+        return hfHeaders(environment: environment, home: home)
+    }
+
     /// A GET against the HF API on the shared session, carrying the token when
     /// we have one. Every listing call goes through here so a gated repo fails
     /// the same way everywhere.
     nonisolated static func hfApiRequest(_ url: URL) -> URLRequest {
         var request = URLRequest(url: url)
-        for (key, value) in hfHeaders() { request.setValue(value, forHTTPHeaderField: key) }
+        for (key, value) in hfHeaders(for: url) { request.setValue(value, forHTTPHeaderField: key) }
         return request
     }
 

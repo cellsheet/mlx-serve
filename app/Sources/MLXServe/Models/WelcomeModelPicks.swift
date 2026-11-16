@@ -48,9 +48,9 @@ enum WelcomeModelPicks {
         func biggest(_ picks: [RecommendedModelPick]) -> RecommendedModelPick? {
             picks.max { $0.approxRAMNeededGB < $1.approxRAMNeededGB }
         }
-        let starter = RecommendedModelPick.starterPick(physicalMemoryBytes: memory.totalBytes)
+        let starter = RecommendedModelPick.starterPick(memory: memory)
         switch starter.family {
-        case .gemma: break
+        case .gemma, .liquid: break
         case .qwen:
             return [WelcomeModelPick(category: codingCategory.label, pick: starter, strength: codingCategory.strength)]
         case .largest:
@@ -72,7 +72,7 @@ enum WelcomeModelPicks {
     /// The row to mark recommended: the app-wide starter pick when it is
     /// listed, else the first row.
     static func recommendedId(in picks: [WelcomeModelPick], memory: SystemMemoryInfo) -> String? {
-        let starter = RecommendedModelPick.starterPick(physicalMemoryBytes: memory.totalBytes)
+        let starter = RecommendedModelPick.starterPick(memory: memory)
         return picks.first { $0.pick.id == starter.id }?.id ?? picks.first?.id
     }
 }

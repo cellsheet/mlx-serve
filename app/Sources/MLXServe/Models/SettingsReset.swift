@@ -54,6 +54,7 @@ enum SettingsReset {
                 f("enableMetrics") { $0.enableMetrics = $1.enableMetrics },
                 f("apiKey") { $0.apiKey = $1.apiKey },
                 f("toolAutocorrect") { $0.toolAutocorrect = $1.toolAutocorrect },
+                f("quitKeepsRunning") { $0.quitKeepsRunning = $1.quitKeepsRunning },
             ]
 
         case .lanSharing:
@@ -149,7 +150,9 @@ enum SettingsReset {
                 f("voiceCloneLabel") { $0.voiceCloneLabel = $1.voiceCloneLabel },
                 f("voiceEngine") { $0.voiceEngine = $1.voiceEngine },
                 f("kokoroVoice") { $0.kokoroVoice = $1.kokoroVoice },
+                f("lfm3Voice") { $0.lfm3Voice = $1.lfm3Voice },
                 f("wakePhrase") { $0.wakePhrase = $1.wakePhrase },
+                f("transcribeEngine") { $0.transcribeEngine = $1.transcribeEngine },
                 f("transcriptNotesModel") { $0.transcriptNotesModel = $1.transcriptNotesModel },
                 f("transcriptAutoStopMinutes") { $0.transcriptAutoStopMinutes = $1.transcriptAutoStopMinutes },
                 f("transcriptAutoStartCamera") { $0.transcriptAutoStartCamera = $1.transcriptAutoStartCamera },

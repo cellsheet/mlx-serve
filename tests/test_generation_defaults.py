@@ -1,5 +1,12 @@
 #!/usr/bin/env python3
-"""Generation policies apply across APIs, reload without model reload, and enforce client locks."""
+"""Global and per-model generation defaults and `ignore_client` across Chat, Messages, Responses, raw Completions and
+Ollama, streamed and not.
+
+  python3 tests/test_generation_defaults.py <model_dir>      # MLX_SERVE_BINARY picks the binary
+
+Checks: an edited defaults file applies on the next request (no model reload), a forced budget closes an adaptive
+`xhigh` thought, a malformed file never refuses a request. Own server on a free port with a private HOME.
+"""
 import json
 import os
 import pathlib
@@ -8,8 +15,9 @@ import subprocess
 import sys
 import tempfile
 import time
-import urllib.error
 import urllib.request
+
+from lib.server import wait_health
 
 binary = pathlib.Path(os.environ.get('MLX_SERVE_BINARY', './zig-out/bin/mlx-serve')).resolve()
 model = pathlib.Path(sys.argv[1]).resolve()
@@ -73,16 +81,10 @@ with tempfile.TemporaryDirectory(prefix='mlx-generation-defaults-') as home:
             '--no-prevent-sleep', '--log-file', str(log_path),
         ], env={**os.environ, 'HOME': home}, stdout=subprocess.DEVNULL, stderr=log)
         try:
-            for _ in range(180):
-                if process.poll() is not None:
-                    raise RuntimeError(log_path.read_text()[-2000:])
-                try:
-                    with urllib.request.urlopen(base + '/health', timeout=1):
-                        break
-                except (urllib.error.URLError, TimeoutError):
-                    time.sleep(1)
-            else:
-                raise RuntimeError('server did not start')
+            try:
+                wait_health(base, 180, process)
+            except RuntimeError:
+                raise RuntimeError(log_path.read_text()[-2000:])
             message = [{'role': 'user', 'content': 'Count from 1 to 100, one number per line.'}]
             cases = [
                 ('/v1/chat/completions', {'model': 'mlx-serve', 'messages': message, 'max_completion_tokens': 64, 'enable_thinking': True, 'reasoning_effort': 'xhigh', 'stream_options': {'include_usage': True}}, 'completion_tokens'),
@@ -130,6 +132,38 @@ with tempfile.TemporaryDirectory(prefix='mlx-generation-defaults-') as home:
                              if f'POST {route} (' in line]
                     check(bool(lines) and all('thinking=false' in line for line in lines),
                           f'{route} stream={stream}: forced effort none beats unforced thinking on')
+            write(global_file, {
+                'temperature': {'value': 0},
+                'max_tokens': {'value': 8},
+                'enable_thinking': {'value': True},
+                'reasoning_effort': {'value': 'low'},
+            })
+            write(model_file, {str(model): {'generation_defaults': {'enable_thinking': {'value': False}}}})
+            silent = [
+                ('/v1/chat/completions', {'model': 'mlx-serve', 'messages': message, 'stream_options': {'include_usage': True}}),
+                ('/v1/messages', {'model': 'mlx-serve', 'messages': message, 'max_tokens': 8}),
+                ('/v1/responses', {'model': 'mlx-serve', 'input': message}),
+            ]
+            for route, body in silent:
+                for stream in (False, True):
+                    start = len(log_path.read_text())
+                    post(route, {**body, 'stream': stream})
+                    lines = [line for line in log_path.read_text()[start:].splitlines()
+                             if f'POST {route} (' in line]
+                    check(bool(lines) and all('thinking=false' in line for line in lines),
+                          f'{route} stream={stream}: model thinking off beats an inherited effort default')
+            start = len(log_path.read_text())
+            post('/v1/chat/completions', {'model': 'mlx-serve', 'messages': message, 'enable_thinking': True})
+            check('thinking=true' in log_path.read_text()[start:], 'client enable_thinking still beats the thinking-off default')
+            write(global_file, {'temperature': {'value': 0}, 'max_tokens': {'value': 8}, 'enable_thinking': {'value': False}})
+            write(model_file, {str(model): {'generation_defaults': {'reasoning_effort': {'value': 'high'}}}})
+            for route, body in silent:
+                start = len(log_path.read_text())
+                post(route, body)
+                lines = [line for line in log_path.read_text()[start:].splitlines() if f'POST {route} (' in line]
+                check(bool(lines) and all('thinking=true' in line for line in lines),
+                      f'{route}: model effort high beats an inherited thinking-off default')
+            write(model_file, {})
             write(global_file, {
                 'temperature': {'value': 0.25},
                 'max_tokens': {'value': 2, 'ignore_client': True},

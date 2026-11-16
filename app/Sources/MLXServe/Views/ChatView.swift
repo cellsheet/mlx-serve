@@ -152,12 +152,12 @@ struct ToolApprovalSheet: View {
     }
 }
 
-/// Horizontal strip of pending attachment chips (images, PDFs, audio) shown
+/// Horizontal strip of pending attachment chips (images, documents, audio) shown
 /// above the message input. Extracted from `ChatDetailView` so its body stays
 /// within the Swift type-checker's complexity budget.
 private struct AttachmentPreviewRow: View {
     @Binding var images: [PendingImage]
-    @Binding var pdfs: [(name: String, text: String)]
+    @Binding var docs: [PendingTextDoc]
     @Binding var videos: [ChatVideo]
     @Binding var audio: [ChatAudio]
 
@@ -170,9 +170,11 @@ private struct AttachmentPreviewRow: View {
                 // Each `detail` is localized by its producer, not by `fileChip`:
                 // a format key has to be completed BEFORE the catalog lookup, or
                 // the lookup keys on the finished sentence and can never match.
-                ForEach(Array(pdfs.enumerated()), id: \.offset) { idx, pdf in
-                    fileChip(idx: idx, name: pdf.name, detail: L10n.format("PDF · %lld chars", pdf.text.count),
-                             icon: "doc.text.fill", tint: .red) { pdfs.remove(at: idx) }
+                ForEach(Array(docs.enumerated()), id: \.offset) { idx, doc in
+                    fileChip(idx: idx, name: doc.name,
+                             detail: doc.kind == .pdf ? L10n.format("PDF · %lld chars", doc.text.count) : L10n.format("Text · %lld chars", doc.text.count),
+                             icon: doc.kind == .pdf ? "doc.text.fill" : "doc.plaintext.fill",
+                             tint: doc.kind == .pdf ? .red : .blue) { docs.remove(at: idx) }
                 }
                 ForEach(Array(videos.enumerated()), id: \.offset) { idx, vid in
                     fileChip(idx: idx, name: vid.name, detail: L10n.format("Video · %lld frames", vid.frameCount),
@@ -397,12 +399,13 @@ private struct MicButton: View {
 /// A top-level (non-`@MainActor`) type so the routing is unit-testable without
 /// the rendered view — it mirrors the attach button's dispatch (see ChatPasteTests).
 enum PasteFileKind: String, Equatable {
-    case folder, pdf, audio, video, image, unhandled
+    case folder, pdf, text, audio, video, image, unhandled
 
     static func classify(ext: String, isDirectory: Bool, audioSupported: Bool, videoSupported: Bool = false) -> PasteFileKind {
         if isDirectory { return .folder }
         let e = ext.lowercased()
         if e == "pdf" { return .pdf }
+        if TextAttachment.isTextFile(ext: e) { return .text }
         if let ut = UTType(filenameExtension: e) {
             if ut.conforms(to: .audio) { return audioSupported ? .audio : .unhandled }
             if ut.conforms(to: .movie) { return videoSupported ? .video : .unhandled }
@@ -430,7 +433,7 @@ struct ChatView: View {
     /// The starter recommendation this Mac gets — same function the welcome
     /// window and the Model Browser read.
     private var starterPick: RecommendedModelPick {
-        RecommendedModelPick.starterPick(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory)
+        RecommendedModelPick.starterPick(memory: .current())
     }
 
     /// Blocking whenever nothing on this Mac can serve a chat. The progress
@@ -462,6 +465,10 @@ struct ChatView: View {
             ModelPaletteSheet()
                 .environmentObject(appState)
                 .environmentObject(server)
+        }
+        // Reads one object, handed over explicitly: no environment to forget at the sheet.
+        .sheet(isPresented: $appState.usageDashboardPresented) {
+            UsageDashboardSheet(usage: server.usage)
         }
     }
 
@@ -558,7 +565,8 @@ struct ChatView: View {
                                                 cancelled: gateCancelled,
                                                 workspace: appState.chatWorkspace,
                                                 welcomePresented: appState.showWelcome,
-                                                palettePresented: appState.modelPalettePresented)
+                                                palettePresented: appState.modelPalettePresented,
+                                                usagePresented: appState.usageDashboardPresented)
             },
             set: { _ in })) {
             ChatModelGateSheet(pick: starterPick, onCancel: cancelGate)
@@ -884,8 +892,8 @@ struct SidebarRowSpansKey: PreferenceKey {
     }
 }
 
-/// The bottom edge of the frosted destination block, measured in the column's
-/// own space — rows above this line are behind glass.
+/// The bottom edge of the destination block, measured in the column's own
+/// space — rows above this line have scrolled out of sight.
 struct SidebarClearBandTopKey: PreferenceKey {
     static let defaultValue: CGFloat = 0
     static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
@@ -954,9 +962,9 @@ struct ChatSidebar: View {
     /// Holding ⌘ numbers the conversation rows. A modifier held down is STATE,
     /// which SwiftUI does not report outside a hovered view — see the monitor.
     @StateObject private var modifiers = ModifierKeyMonitor()
-    /// Where the frosted destination block ENDS, and where the panel ends, in
-    /// the column's own space — the band a conversation row has to sit inside
-    /// to be readable. Measured rather than derived from the inset's height:
+    /// Where the destination block ENDS, and where the panel ends, in the
+    /// column's own space — the band a conversation row has to sit inside to
+    /// be readable. Measured rather than derived from the block's height:
     /// the block's contents vary (the Create list, the download badge), so the
     /// one number that cannot go stale is the one the block reports itself.
     @State private var clearBandTop: CGFloat = 0
@@ -964,7 +972,7 @@ struct ChatSidebar: View {
     /// Each conversation row's vertical extent, reported only while ⌘ is down.
     @State private var rowSpans: [UUID: SidebarRowSpan] = [:]
 
-    /// The rows a number may land on: those fully clear of the frosted block
+    /// The rows a number may land on: those fully clear of the destination block
     /// and inside the panel. `nil` means "not measured" — before the first
     /// layout after ⌘ goes down — and numbers everything, which is the old
     /// behaviour rather than a sidebar of blank rows for one frame.
@@ -976,7 +984,10 @@ struct ChatSidebar: View {
     }
 
     var body: some View {
-        conversationsSidebar
+        VStack(spacing: 0) {
+            conversationsSidebar
+            UsageStrip(usage: appState.server.usage) { appState.showUsageDashboard() }
+        }
     }
 
     /// ⌘1…⌘9 jumps to the row wearing that number; ⌃⌘1…⌃⌘9 ranges to it from
@@ -1067,7 +1078,7 @@ struct ChatSidebar: View {
         }
     }
 
-    private var conversationsSidebar: some View {
+    private var sessionList: some View {
         // No `selection:` binding: a List draws its own selection tint UNDER
         // `listRowBackground`, which is the double highlight — two grays, the
         // inner one a different value from the destinations above, and an accent
@@ -1209,11 +1220,9 @@ struct ChatSidebar: View {
                 }
             }
         }
-        // The platform's own scroll-edge effect at BOTH ends: rows pass under
-        // the window's top edge and under the New Chat row (a `safeAreaInset`,
-        // so content scrolls beneath it), and a soft edge is how macOS frosts
-        // that overlap. Not a hand-drawn band — a custom strip pulled into this
-        // area once looked native and swallowed every click in it.
+        // The platform's own soft scroll edge at both ends. Not a hand-drawn
+        // band — a custom strip pulled into this area once looked native and
+        // swallowed every click in it.
         .scrollEdgeEffectStyle(.soft, for: [.top, .bottom])
         // No blanket `.onChange(of: activeChatId) { showConversation() }`:
         // every deliberate route into a conversation (the row button above,
@@ -1221,6 +1230,9 @@ struct ChatSidebar: View {
         // the id ALSO moves on deleteSession's fallback — which yanked the
         // user out of the Models/Create/Settings pane they were browsing when
         // they deleted the active chat from the sidebar.
+    }
+
+    private var destinations: some View {
         // No Agents entry here: "Manage Agents…" lives in the composer's agent
         // chip, next to the control it configures, and a second route to the
         // same window only competed with the conversation list. Models is a
@@ -1230,77 +1242,81 @@ struct ChatSidebar: View {
         // window can BE, then what you've said. Selecting any of them changes
         // only the content area — the sidebar never rearranges itself, so the
         // list of places stays where the eye learned it.
-        .safeAreaInset(edge: .top) {
-            VStack(spacing: 2) {
-                // Starting something new (a chat, a coding CLI) is the +
-                // beside the Sessions heading — one place, next to the list
-                // it adds to — rather than two destination rows up here.
-                destinationRow("Models", icon: "square.stack.3d.up",
-                               selected: appState.chatWorkspace.isModels,
-                               badge: activeDownloadCount) {
-                    appState.chatWorkspace.isModels ? appState.showConversation() : appState.showModels()
-                }
-                destinationRow("Settings", icon: "gearshape",
-                               selected: appState.chatWorkspace.isSettings) {
-                    appState.chatWorkspace.isSettings ? appState.showConversation() : appState.showSettings()
-                }
+        VStack(spacing: 2) {
+            // Starting something new (a chat, a coding CLI) is the +
+            // beside the Sessions heading — one place, next to the list
+            // it adds to — rather than two destination rows up here.
+            destinationRow("Models", icon: "square.stack.3d.up",
+                           selected: appState.chatWorkspace.isModels,
+                           badge: activeDownloadCount) {
+                appState.chatWorkspace.isModels ? appState.showConversation() : appState.showModels()
+            }
+            destinationRow("Settings", icon: "gearshape",
+                           selected: appState.chatWorkspace.isSettings) {
+                appState.chatWorkspace.isSettings ? appState.showConversation() : appState.showSettings()
+            }
 
-                // The Create pages, from the SAME catalogue the discovery chips
-                // and the Tools menu iterate (`sidebarCreateItems` — a filter on
-                // `mediaItems`, so the three surfaces cannot drift). Each row is
-                // the mode switch for its generator page, exactly like Models.
-                sectionHeader("Create")
-                ForEach(ChatEmptyState.sidebarCreateItems) { item in
-                    if case .create(let experiment) = item.action {
-                        destinationRow(item.title, icon: item.systemImage,
-                                       selected: appState.chatWorkspace.experiment == experiment) {
-                            if appState.chatWorkspace.experiment == experiment {
-                                appState.showConversation()
-                            } else {
-                                appState.showCreate(experiment)
-                            }
+            // The Create pages, from the SAME catalogue the discovery chips
+            // and the Tools menu iterate (`sidebarCreateItems` — a filter on
+            // `mediaItems`, so the three surfaces cannot drift). Each row is
+            // the mode switch for its generator page, exactly like Models.
+            sectionHeader("Create")
+            ForEach(ChatEmptyState.sidebarCreateItems) { item in
+                if case .create(let experiment) = item.action {
+                    destinationRow(item.title, icon: item.systemImage,
+                                   selected: appState.chatWorkspace.experiment == experiment) {
+                        if appState.chatWorkspace.experiment == experiment {
+                            appState.showConversation()
+                        } else {
+                            appState.showCreate(experiment)
                         }
                     }
                 }
+            }
 
-                // The agent/automation cluster, below Create. A GAP on its
-                // first row instead of a heading: nothing here is a Create
-                // item, and proximity is what would say otherwise.
-                agentsRow
-                    .padding(.top, 10)
-                destinationRow("Tasks", icon: "clock.badge.checkmark",
-                               selected: appState.chatWorkspace.isTasks) {
-                    appState.chatWorkspace.isTasks ? appState.showConversation() : appState.showTasks()
-                }
-                // No "Chats" heading here: the list carries its own section
-                // headers ("Agents", "Sessions"), and one of them appears only
-                // when it has rows. A heading pinned in this inset could not
-                // do that — it would sit above an empty list announcing a
-                // section that isn't there.
+            // The agent/automation cluster, below Create. A GAP on its
+            // first row instead of a heading: nothing here is a Create
+            // item, and proximity is what would say otherwise.
+            agentsRow
+                .padding(.top, 10)
+            destinationRow("Tasks", icon: "clock.badge.checkmark",
+                           selected: appState.chatWorkspace.isTasks) {
+                appState.chatWorkspace.isTasks ? appState.showConversation() : appState.showTasks()
             }
-            // One gutter for the whole panel — the conversation rows below
-            // apply the same constant, so the two halves are the same width by
-            // construction rather than by two numbers that happen to agree.
-            .padding(.horizontal, ChatMetrics.sidebarGutter)
-            .padding(.top, 10)
-            .padding(.bottom, 8)
-            // Where the frost ENDS. This block is what conversation rows scroll
-            // under, so its own bottom edge is the line between "readable" and
-            // "behind glass" — no constant to keep in step with its contents.
-            .background {
-                GeometryReader { proxy in
-                    Color.clear.preference(
-                        key: SidebarClearBandTopKey.self,
-                        value: proxy.frame(in: .named(ChatSidebar.bandSpace)).maxY)
-                }
+            // No "Chats" heading here: the list carries its own section
+            // headers ("Agents", "Sessions"), and one of them appears only
+            // when it has rows. A heading pinned in this inset could not
+            // do that — it would sit above an empty list announcing a
+            // section that isn't there.
+        }
+        // One gutter for the whole panel — the conversation rows below
+        // apply the same constant, so the two halves are the same width by
+        // construction rather than by two numbers that happen to agree.
+        .padding(.horizontal, ChatMetrics.sidebarGutter)
+        .padding(.top, 10)
+        .padding(.bottom, 8)
+        // Where the visible list begins: rows above this line have scrolled
+        // out of sight. No constant to keep in step with the block's contents.
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: SidebarClearBandTopKey.self,
+                    value: proxy.frame(in: .named(ChatSidebar.bandSpace)).maxY)
             }
-            // No backdrop: the toolbar's BAR is back, so `scrollEdgeEffectStyle`
-            // has something to attach to again and the platform frosts what
-            // scrolls beneath this block.
+        }
+    }
+
+    /// The destinations ABOVE the session list, never a `safeAreaInset` over it:
+    /// the platform frosts only what scrolls under the toolbar's bar, so rows
+    /// scrolled under the inset drew straight over Agents and Tasks.
+    private var conversationsSidebar: some View {
+        VStack(spacing: 0) {
+            destinations
+            sessionList
         }
         // The panel's own bottom edge closes the band — in this space that is
         // the column's HEIGHT, which is the whole "how much window is there?"
-        // question the badge count answers. Applied OUTSIDE the safeAreaInset
+        // question the badge count answers. Applied to the stack holding both
         // so it measures the whole column, and so the three readers below are
         // ancestors of the block that publishes the top edge — a preference
         // only travels up.
@@ -1320,8 +1336,8 @@ struct ChatSidebar: View {
                     value: proxy.frame(in: .named(ChatSidebar.bandSpace)).maxY)
             }
         }
-        // Declared here, OUTSIDE both readers and the inset, so the block, the
-        // column and every row resolve against the same origin.
+        // Declared here, OUTSIDE both readers, so the block, the column and
+        // every row resolve against the same origin.
         .coordinateSpace(.named(ChatSidebar.bandSpace))
         .onPreferenceChange(SidebarClearBandTopKey.self) { value in
             applyMeasurement(value, to: $clearBandTop)
@@ -1610,48 +1626,16 @@ struct ChatSidebar: View {
             // to, so that answer belongs on the first line rather than in a
             // caption under a title derived from whatever you typed first.
             let agent = appState.agents.agent(id: session.agentId)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    if session.isExternalBridge {
-                        Image(systemName: "paperplane.fill")
-                            .font(.app(.caption2))
-                            .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.accentColor)
-                            .help("Telegram conversation (view only)")
-                    }
-                    if let agent {
-                        Image(systemName: agent.symbol)
-                            .font(.app(.caption2))
-                            .foregroundStyle(Color.accentColor)
-                    } else if !session.isExternalBridge {
-                        // Every row in this column carries a glyph saying what
-                        // it is — a terminal, an agent, a plain conversation.
-                        Image(systemName: "bubble.left")
-                            .font(.app(.subheadline, weight: .medium))
-                            .foregroundStyle(.secondary)
-                    }
-                    let displayTitle = ChatSessionTitle.display(title: session.title,
-                                                                agentName: agent?.name)
-                    Text(displayTitle == "New Chat" ? L10n.text(displayTitle) : displayTitle)
-                        .font(.app(.rowTitle))
-                        .lineLimit(1)
-                        .foregroundStyle(.primary)
-                    if let dot = activity.dot(for: session.id, isSelected: isSelected) {
-                        activityDot(for: dot)
-                    }
-                }
-                // What this particular conversation is about, displaced from
-                // the title line by the agent's name. It is also the only
-                // thing telling a second thread with the same agent apart
-                // from the first — without it the sidebar draws two identical
-                // rows. Absent until the thread has said something, so a new
-                // one is a single line exactly like a destination row.
-                if let subject = ChatSessionTitle.subject(title: session.title,
-                                                          agentName: agent?.name) {
-                    Text(L10n.text(subject))
-                        .font(.app(.caption2))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                        .foregroundStyle(.secondary)
+            let displayTitle = ChatSessionTitle.display(title: session.title, agentName: agent?.name)
+            SidebarSessionLabel(
+                title: displayTitle == "New Chat" ? L10n.text(displayTitle) : displayTitle,
+                subject: ChatSessionTitle.subject(title: session.title, agentName: agent?.name).map { subject in L10n.text(subject) },
+                agentSymbol: agent?.symbol,
+                isExternalBridge: session.isExternalBridge,
+                isSelected: isSelected
+            ) {
+                if let dot = activity.dot(for: session.id, isSelected: isSelected) {
+                    activityDot(for: dot)
                 }
             }
             // Room kept for the delete button at ALL times, not only while
@@ -1670,8 +1654,8 @@ struct ChatSidebar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        // Where this row sits, so the numbering can skip whatever is under the
-        // frosted block. Attached ONLY while ⌘ is down: a probe on every row is
+        // Where this row sits, so the numbering can skip whatever has scrolled
+        // above the list. Attached ONLY while ⌘ is down: a probe on every row is
         // a preference write per row per scroll frame, and outside this
         // transient mode nothing reads the answer.
         .background(rowSpanProbe(session.id))
@@ -1850,8 +1834,8 @@ struct ChatSidebar: View {
         }
     }
 
-    /// Where a row sits, so the numbering can skip whatever is under the
-    /// frosted block. Attached ONLY while ⌘ is down: a probe on every row is
+    /// Where a row sits, so the numbering can skip whatever has scrolled
+    /// above the list. Attached ONLY while ⌘ is down: a probe on every row is
     /// a preference write per row per scroll frame, and outside this
     /// transient mode nothing reads the answer.
     @ViewBuilder
@@ -1867,7 +1851,7 @@ struct ChatSidebar: View {
     }
 
     /// The ⌘-digit badge for a row, nil when it wears none (⌘ up, or the row
-    /// is under the frost). Shared by chat and terminal rows — one panel, one
+    /// has scrolled out of sight). Shared by chat and terminal rows — one panel, one
     /// numbering.
     private func quickSwitchBadge(for id: UUID) -> AnyView? {
         guard modifiers.commandHeld,
@@ -2064,7 +2048,7 @@ struct ChatDetailView: View {
     @State private var scrollPosition = ScrollPosition(idType: Never.self, edge: .bottom)
     @State private var pasteMonitor: Any?
     @State private var pendingImages: [PendingImage] = []
-    @State private var pendingPDFs: [(name: String, text: String)] = []
+    @State private var pendingDocs: [PendingTextDoc] = []
     @State private var pendingVideos: [ChatVideo] = []
     @State private var pendingAudio: [ChatAudio] = []
     @StateObject private var recorder = AudioRecorder()
@@ -2127,6 +2111,8 @@ struct ChatDetailView: View {
     /// Highlighted row; Escape hides the menu without clearing what was typed.
     @State private var slashSelection: Int = 0
     @State private var slashDismissed: Bool = false
+    /// What turning Voice on was missing (the mic, the speech model): its alert offers the fix.
+    @State private var voiceSetupIssue: VoicePreflight.Issue?
 
     /// Skills answering the half-typed command, or none when the menu is
     /// closed. Guarded by `SlashCommands.query` FIRST: the skills folder is
@@ -2874,8 +2860,8 @@ struct ChatDetailView: View {
                 .padding(.vertical, 12)
               } else {
                 // Pending attachment thumbnails (images + PDFs + videos + audio)
-                if !pendingImages.isEmpty || !pendingPDFs.isEmpty || !pendingVideos.isEmpty || !pendingAudio.isEmpty {
-                    AttachmentPreviewRow(images: $pendingImages, pdfs: $pendingPDFs, videos: $pendingVideos, audio: $pendingAudio)
+                if !pendingImages.isEmpty || !pendingDocs.isEmpty || !pendingVideos.isEmpty || !pendingAudio.isEmpty {
+                    AttachmentPreviewRow(images: $pendingImages, docs: $pendingDocs, videos: $pendingVideos, audio: $pendingAudio)
                 }
 
                 // Attached document folder (mini RAG) — indexing progress / ready chip
@@ -2897,7 +2883,7 @@ struct ChatDetailView: View {
                 // not a sheet over the transcript (the sheet hid the
                 // conversation and duplicated the composer's own toggles).
                 // Renders nothing while voice is off.
-                VoiceOrbView(controller: appState.voice, sessionId: sessionId)
+                VoiceOrbView(controller: appState.chatVoice, sessionId: sessionId)
 
                 // The note waiting for the agent's next step, where the user
                 // is looking during a long run.
@@ -2960,15 +2946,22 @@ struct ChatDetailView: View {
                 .frame(width: 0, height: 0)
                 .opacity(0)
         )
-        .onDrop(of: [.image, .pdf, .audio, .movie], isTargeted: nil) { providers in
+        .onDrop(of: [.image, .pdf, .audio, .movie, .fileURL], isTargeted: nil) { providers in
             for provider in providers {
-                if provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) {
+                // A text or source file, told by its name: a `.zig` has no system type, and a `.ts` has a video one.
+                if TextAttachment.isTextFile(ext: ((provider.suggestedName ?? "") as NSString).pathExtension)
+                    || provider.registeredTypeIdentifiers.contains(where: { UTType($0).map(TextAttachment.isTextType) ?? false }) {
+                    _ = provider.loadObject(ofClass: URL.self) { url, _ in
+                        guard let url, TextAttachment.isTextFile(ext: url.pathExtension) else { return }
+                        DispatchQueue.main.async { addTextAttachment(url) }
+                    }
+                } else if provider.hasItemConformingToTypeIdentifier(UTType.pdf.identifier) {
                     provider.loadFileRepresentation(forTypeIdentifier: UTType.pdf.identifier) { url, _ in
                         guard let url = url else { return }
                         let name = url.lastPathComponent
                         if let text = Self.extractPDFText(from: url) {
                             DispatchQueue.main.async {
-                                pendingPDFs.append((name: name, text: text))
+                                pendingDocs.append(PendingTextDoc(name: name, text: text, kind: .pdf))
                             }
                         } else {
                             DispatchQueue.main.async { showPDFError(name) }
@@ -3363,15 +3356,26 @@ struct ChatDetailView: View {
         .disabled(!canAnswer
                   || (composerState == .idle
                       && inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                      && pendingImages.isEmpty && pendingPDFs.isEmpty && pendingVideos.isEmpty && pendingAudio.isEmpty))
+                      && pendingImages.isEmpty && pendingDocs.isEmpty && pendingVideos.isEmpty && pendingAudio.isEmpty))
         }
     }
 
     /// Composer-row voice toggle — see `VoiceComposerToggle` for why it's an
     /// observing child view rather than a Button reading `appState.voice` here.
+    /// The chat window's voice button: purple when the model hears you itself (LFM3 Audio, Omni).
     private var voiceToggle: some View {
-        VoiceComposerToggle(controller: appState.voice, sessionId: sessionId,
-                            disabled: server.status != .running) { startVoiceMode() }
+        VoiceComposerToggle(controller: appState.chatVoice, sessionId: sessionId,
+                            disabled: server.status != .running,
+                            hears: server.chatModelInfo?.speaks == true) { startVoiceMode() }
+        .alert(L10n.text(voiceSetupIssue.map { VoicePreflight.shortMessage(for: $0) } ?? ""),
+               isPresented: Binding(get: { voiceSetupIssue != nil }, set: { if !$0 { voiceSetupIssue = nil } }),
+               presenting: voiceSetupIssue) { issue in
+            Button(L10n.text(VoicePreflight.actionLabel(for: issue))) { appState.fixVoiceSetup(issue) }
+                .keyboardShortcut(.defaultAction)
+            Button(L10n.text("Cancel"), role: .cancel) {}
+        } message: { issue in
+            Text(VoicePreflight.detail(for: issue))
+        }
     }
 
     // MARK: - Document Folder (mini RAG)
@@ -3467,10 +3471,12 @@ struct ChatDetailView: View {
             attachDocumentFolder(url)
         case .pdf:
             if let text = Self.extractPDFText(from: url) {
-                pendingPDFs.append((name: url.lastPathComponent, text: text))
+                pendingDocs.append(PendingTextDoc(name: url.lastPathComponent, text: text, kind: .pdf))
             } else {
                 showPDFError(url.lastPathComponent)
             }
+        case .text:
+            addTextAttachment(url)
         case .audio:
             addAudioAttachment(url)
         case .video:
@@ -3491,7 +3497,7 @@ struct ChatDetailView: View {
     private func pickAttachment() {
         let panel = OpenPanel.make()
         // Only offer audio/video on models that can use them.
-        var types: [UTType] = [.image, .pdf]
+        var types: [UTType] = [.image, .pdf] + TextAttachment.contentTypes
         if videoSupported { types.append(.movie) }
         if audioSupported { types.append(.audio) }
         panel.allowedContentTypes = types
@@ -3502,10 +3508,12 @@ struct ChatDetailView: View {
             for url in panel.urls {
                 if url.pathExtension.lowercased() == "pdf" {
                     if let text = Self.extractPDFText(from: url) {
-                        pendingPDFs.append((name: url.lastPathComponent, text: text))
+                        pendingDocs.append(PendingTextDoc(name: url.lastPathComponent, text: text, kind: .pdf))
                     } else {
                         showPDFError(url.lastPathComponent)
                     }
+                } else if TextAttachment.isTextFile(ext: url.pathExtension) {
+                    addTextAttachment(url)
                 } else if let utType = UTType(filenameExtension: url.pathExtension), utType.conforms(to: .audio) {
                     addAudioAttachment(url)
                 } else if videoSupported, let utType = UTType(filenameExtension: url.pathExtension), utType.conforms(to: .movie) {
@@ -3645,13 +3653,25 @@ struct ChatDetailView: View {
         alert.runModal()
     }
 
-    /// Build a preamble string that joins all pending PDFs and clears the list.
-    /// Returns "" when nothing is pending.
-    private func consumePendingPDFsAsText() -> String {
-        guard !pendingPDFs.isEmpty else { return "" }
-        let combined = pendingPDFs.map { "[PDF: \($0.name)]\n\($0.text)" }.joined(separator: "\n\n")
-        pendingPDFs = []
-        return combined
+    /// The preamble that carries the pending PDFs and text files, clearing the list. "" when nothing is pending.
+    private func consumePendingDocsAsText() -> String {
+        defer { pendingDocs = [] }
+        return PendingTextDoc.preamble(pendingDocs)
+    }
+
+    /// Attach a text or source file, or say why it cannot be read as one.
+    private func addTextAttachment(_ url: URL) {
+        let name = url.lastPathComponent
+        if let text = TextAttachment.read(url) {
+            pendingDocs.append(PendingTextDoc(name: name, text: text, kind: .text))
+            return
+        }
+        let alert = NSAlert()
+        alert.messageText = L10n.text("Couldn't read text file")
+        alert.informativeText = L10n.format("%@ is empty, binary, or larger than %@.", name,
+                                            ByteCountFormatter.string(fromByteCount: Int64(TextAttachment.maxBytes), countStyle: .file))
+        alert.alertStyle = .warning
+        alert.runModal()
     }
 
     /// Write the pending attachments out and hand back the messages' images,
@@ -3913,20 +3933,13 @@ struct ChatDetailView: View {
     /// "move it here" click), so by the time this runs the mic is free. The
     /// orb renders inline in the BOUND session's tab — nothing to "present".
     private func startVoiceMode() {
-        guard !appState.voice.isActive else { return }
-        // Sync the voice toggles to the chat session being opened — talking should
-        // start in the same Think/Tools/MCP mode as the chat you launched it from.
-        if let s = session {
-            appState.voice.enableThinking = s.enableThinking
-            appState.voice.agentMode = s.mode == .agent
-            appState.voice.mcpMode = s.useMCP
-            // …and to the same AGENT. Voice routes each turn into its agent's own
-            // thread, so without this a tray default of "Chef" would pull the
-            // conversation out of the tab you launched voice from.
-            appState.defaultAgentId = s.agentId
+        let voice = appState.chatVoice
+        guard !voice.isActive else { return }
+        // Talk in this tab: each turn takes its toggles and agent then (the tray's pick stays the tray's).
+        Task {
+            // A missing prerequisite (the mic, the speech model) asks for its fix here, where Voice was turned on.
+            if !(await voice.begin(session: sessionId)) { voiceSetupIssue = voice.setupIssue }
         }
-        appState.sessionForAgent(session?.agentId)
-        Task { _ = await appState.voice.begin() }   // on permission failure the orb shows the error
     }
 
     // MARK: - Send Message
@@ -4040,7 +4053,7 @@ struct ChatDetailView: View {
         let attachedImages = consumePendingImages()
         let attachedVideos = consumePendingVideos()
         let attachedAudio = consumePendingAudio()
-        let pdfText = consumePendingPDFsAsText()
+        let pdfText = consumePendingDocsAsText()
         guard !text.isEmpty || attachedImages != nil || attachedVideos != nil || attachedAudio != nil || !pdfText.isEmpty,
               composerState != .generatingHere, canAnswer else { return }
         inputText = ""

@@ -10,10 +10,12 @@
 #
 # Usage: ./tests/test_metrics_outcomes.sh [model_dir] [port]
 #   Starts its own server. Default model: Gemma 4 E4B 8-bit.
+source "$(dirname "$0")/_lib_models.sh"
 
 set -u
+source "$(dirname "$0")/lib/server.sh"
 
-MODEL="${1:-$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit}"
+MODEL="${1:-$(find_model mlx-community/gemma-4-e4b-it-8bit || echo "$HOME/.mlx-serve/models/mlx-community/gemma-4-e4b-it-8bit")}"
 PORT="${2:-11293}"
 BASE="http://127.0.0.1:$PORT"
 BINARY="${BINARY:-./zig-out/bin/mlx-serve}"
@@ -39,18 +41,14 @@ if [ ! -d "$MODEL" ]; then
     exit 0
 fi
 
-pkill -f "mlx-serve.*--port $PORT" 2>/dev/null || true
+srv_preclean "$PORT"
 sleep 1
 
 "$BINARY" --model "$MODEL" --serve --port "$PORT" --metrics --no-pld --ctx-size 1024 --log-level warn > "$LOG" 2>&1 &
 SERVER_PID=$!
 trap 'kill "$SERVER_PID" 2>/dev/null; wait "$SERVER_PID" 2>/dev/null || true' EXIT
 
-for _ in $(seq 1 90); do
-    curl -sf "$BASE/health" >/dev/null 2>&1 && break
-    sleep 1
-done
-curl -sf "$BASE/health" >/dev/null 2>&1 || { echo "FAIL: server never became healthy on port $PORT"; exit 1; }
+srv_wait_health "$BASE" 90 1 || { echo "FAIL: server never became healthy on port $PORT"; exit 1; }
 
 # "success cancelled failed rejected" from /metrics.json.
 counters() {

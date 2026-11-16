@@ -65,9 +65,12 @@ enum AgentEngine {
 
     // MARK: - History Building
 
-    /// User message appended when history ends on a tool result: some models
-    /// (Gemma 4 E4B) cannot continue without one. Shared with `TestServer`.
-    static let toolRoundNudge = "Continue. If the task is complete, reply with a short plain-text summary for the user (what got done, where it lives, any caveats) — no tool calls, no JSON. If more work is needed, make the next tool call."
+    /// The request's messages: the system prompt, then the history AS IT IS. A history that ends on a tool result
+    /// is sent that way (the server's template opens the assistant turn after it): a message put there in the user
+    /// role reads to the model as the user speaking. Shared with `TestServer`.
+    static func requestMessages(systemPrompt: String, history: [[String: Any]]) -> [[String: Any]] {
+        [["role": "system", "content": systemPrompt]] + history
+    }
 
     /// Build API-ready message history from chat messages with budget-aware truncation.
     ///
@@ -212,21 +215,8 @@ enum AgentEngine {
             if content.count > 500 {
                 content = String(content.prefix(500)) + "..."
             }
-            var dict: [String: Any] = ["role": "assistant"]
-            if !content.isEmpty { dict["content"] = content }
-            if let tcs = msg.toolCalls, !tcs.isEmpty {
-                dict["tool_calls"] = tcs.map { tc -> [String: Any] in
-                    [
-                        "id": tc.id,
-                        "type": "function",
-                        "function": [
-                            "name": tc.name,
-                            "arguments": tc.arguments
-                        ] as [String: Any]
-                    ]
-                }
-            }
-            history.append(dict)
+            // Text only: its tool results fell outside the window, and a strict API 400s on unanswered calls.
+            history.append(["role": "assistant", "content": content])
         }
 
         // Without history images only the last user message carries its images.
@@ -235,10 +225,13 @@ enum AgentEngine {
             : nil
 
         // Emit messages from the backward-walk window.
+        var openCalls = Set<String>()
         for (i, msg) in window.enumerated() {
             if msg.failedRetry { continue }
             // Tool responses — progressive truncation once the model has answered them
             if let callId = msg.toolCallId {
+                // A result whose call fell outside the window is an orphan a strict API refuses.
+                guard openCalls.remove(callId) != nil else { continue }
                 let isRecent = toolResultsSeen >= totalToolResults - 2
                 let unanswered = lastReplyIdx.map { i > $0 } ?? true
                 let limit = unanswered ? msg.content.count : (isRecent ? recentLimit : olderLimit)
@@ -278,6 +271,7 @@ enum AgentEngine {
                         ] as [String: Any]
                     ]
                 }
+                openCalls.formUnion(tcs.map(\.id))
                 history.append(dict)
                 continue
             }

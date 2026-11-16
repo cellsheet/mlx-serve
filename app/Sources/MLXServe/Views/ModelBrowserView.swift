@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Model Browser: five sections (`ModelBrowserSection`), switched by the bar
+/// Model Browser: six sections (`ModelBrowserSection`), switched by the bar
 /// across the top of the content area.
 struct ModelBrowserPane: View {
     /// Which section is showing. The pane's own bar drives it: the sidebar is
@@ -33,6 +33,7 @@ struct ModelBrowserPane: View {
             + readyCount(VideoModelPreset.all)
             + readyCount(MusicModelPreset.all)
             + readyCount(SoundModelPreset.all)
+            + readyCount(Model3DModelPreset.modelBrowserCatalog)
         return .live(localModelCount: appState.localModels.count,
                      activeDownloadCount: activeDownloads.count,
                      mediaReadyCount: media)
@@ -84,13 +85,14 @@ struct ModelBrowserPane: View {
         case .myModels:     MyModelsPane(filter: $localFilter)
         case .downloads:    DownloadsPane(items: activeDownloads)
         case .media:        MediaPane()
+        case .plugins:      PluginsPane(restartServer: appState.restartServer)
         }
     }
 }
 
 // MARK: - Section bar
 
-/// The browser's five sections, across the top of the content area.
+/// The browser's six sections, across the top of the content area.
 private struct ModelBrowserSectionBar: View {
     @Binding var section: ModelBrowserSection
     let badges: ModelBrowserBadgeCounts
@@ -158,7 +160,7 @@ private struct RecommendedPane: View {
     /// fourteen across four sections.
     private var memory: SystemMemoryInfo { SystemMemoryInfo.current() }
     private var starter: RecommendedModelPick {
-        RecommendedModelPick.starterPick(physicalMemoryBytes: memory.totalBytes)
+        RecommendedModelPick.starterPick(memory: memory)
     }
 
     var body: some View {
@@ -248,8 +250,8 @@ private struct RecommendedModelTable: View {
 
     private var families: [Family] {
         [
-            Family(id: "gemma", title: "Gemma 4", systemImage: "g.circle", tint: .blue,
-                   picks: RecommendedModelPick.gemmaCatalog),
+            Family(id: "liquid", title: "Liquid LFM3", systemImage: "waveform.and.person.filled", tint: .purple,
+                   picks: RecommendedModelPick.liquidCatalog),
             Family(id: "qwen", title: "Qwen", systemImage: "q.circle", tint: .teal,
                    picks: RecommendedModelPick.qwenCatalog),
             Family(id: "largest", title: "Largest models", systemImage: "memorychip", tint: .red,
@@ -413,7 +415,7 @@ private struct RecommendedModelTableRow: View {
     /// The other half of the catalogue — see `ModelBrowserUse.mediaModel`.
     private var usableMedia: (model: LocalModel, modality: MediaModality)? {
         let path = pick.ggufFilename != nil ? ggufFilePath : downloads.existingModelDir(for: pick.repoId)
-        return ModelBrowserUse.mediaModel(atPath: path, in: appState.localModels)
+        return ModelBrowserUse.mediaModel(atPath: path, in: appState.localModels, rows: appState.server.allModels)
     }
 
     var body: some View {
@@ -947,12 +949,13 @@ private struct DownloadsPane: View {
 
 // MARK: - Media pane
 
-/// Every media-generation model (image/audio/video/music), grouped by
-/// modality. Its own sidebar destination — there's one catalog per modality
-/// and none of them are large enough to need Discover-style search, so one
-/// scrollable page beats splitting each modality into its own sidebar row.
+/// Every media-generation model (image/audio/video/music/sound), plus the
+/// recommended 3D one, grouped by modality. Its own sidebar destination —
+/// there's one catalog per modality and none of them are large enough to need
+/// Discover-style search, so one scrollable page beats splitting each
+/// modality into its own sidebar row.
 private struct MediaPane: View {
-    private var physicalMemory: UInt64 { ProcessInfo.processInfo.physicalMemory }
+    private var memory: SystemMemoryInfo { SystemMemoryInfo.current() }
 
     var body: some View {
         ScrollView {
@@ -963,7 +966,7 @@ private struct MediaPane: View {
                     systemImage: "photo",
                     tint: .pink
                 ) {
-                    ForEach(ImageModelPreset.all) { MediaModelRow(preset: $0, modality: .image, physicalMemoryBytes: physicalMemory) }
+                    ForEach(ImageModelPreset.all) { MediaModelRow(preset: $0, modality: .image, memory: memory) }
                 }
                 ModelGroupSection(
                     title: "Audio",
@@ -974,7 +977,7 @@ private struct MediaPane: View {
                     // The browser lists the FULL catalog — Kokoro is voice-mode
                     // only (out of `.all`, which the media panes offer) but is
                     // still a model the user can fetch from here.
-                    ForEach(AudioModelPreset.allIncludingVoiceOnly) { MediaModelRow(preset: $0, modality: .voice, physicalMemoryBytes: physicalMemory) }
+                    ForEach(AudioModelPreset.allIncludingVoiceOnly) { MediaModelRow(preset: $0, modality: .voice, memory: memory) }
                 }
                 ModelGroupSection(
                     title: "Video",
@@ -982,7 +985,7 @@ private struct MediaPane: View {
                     systemImage: "film",
                     tint: .indigo
                 ) {
-                    ForEach(VideoModelPreset.all) { MediaModelRow(preset: $0, modality: .video, physicalMemoryBytes: physicalMemory) }
+                    ForEach(VideoModelPreset.all) { MediaModelRow(preset: $0, modality: .video, memory: memory) }
                 }
                 ModelGroupSection(
                     title: "Music",
@@ -990,7 +993,7 @@ private struct MediaPane: View {
                     systemImage: "music.note",
                     tint: .orange
                 ) {
-                    ForEach(MusicModelPreset.all) { MediaModelRow(preset: $0, modality: .music, physicalMemoryBytes: physicalMemory) }
+                    ForEach(MusicModelPreset.all) { MediaModelRow(preset: $0, modality: .music, memory: memory) }
                 }
                 ModelGroupSection(
                     title: "Sound Effects",
@@ -998,7 +1001,15 @@ private struct MediaPane: View {
                     systemImage: "speaker.wave.3",
                     tint: .teal
                 ) {
-                    ForEach(SoundModelPreset.all) { MediaModelRow(preset: $0, modality: .sound, physicalMemoryBytes: physicalMemory) }
+                    ForEach(SoundModelPreset.all) { MediaModelRow(preset: $0, modality: .sound, memory: memory) }
+                }
+                ModelGroupSection(
+                    title: "3D",
+                    subtitle: "Photo to 3D: one picture in, a 3D Gaussian splat out.",
+                    systemImage: "cube.transparent",
+                    tint: .purple
+                ) {
+                    ForEach(Model3DModelPreset.modelBrowserCatalog) { MediaModelRow(preset: $0, modality: .mesh, memory: memory) }
                 }
             }
             .padding(16)
@@ -1038,7 +1049,7 @@ private struct ModelGroupSection<Content: View>: View {
     }
 }
 
-/// One row for any media preset (image/audio/video/music) — generic over
+/// One row for any media preset — generic over
 /// `MediaModelPreset` so the four modalities share this instead of four
 /// near-duplicate views. Download/progress/retry mirrors `BundleDownloadBar`.
 ///
@@ -1052,7 +1063,7 @@ private struct ModelGroupSection<Content: View>: View {
 private struct MediaModelRow<Preset: MediaModelPreset>: View {
     let preset: Preset
     let modality: MediaModality
-    let physicalMemoryBytes: UInt64
+    let memory: SystemMemoryInfo
     @EnvironmentObject var downloads: DownloadManager
     @EnvironmentObject var appState: AppState
     @State private var confirmDelete = false
@@ -1067,7 +1078,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
     /// Soft signal only — shows a warning, never blocks downloading or using
     /// it (same "warn, don't gate" policy as the Recommended pane).
     private var meetsRequirements: Bool {
-        preset.meetsSystemRequirements(physicalMemoryBytes: physicalMemoryBytes)
+        preset.meetsSystemRequirements(memory: memory)
     }
 
     var body: some View {
@@ -1090,7 +1101,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
 
                 if !meetsRequirements {
                     Label(
-                        "Needs about \(preset.approxRAMGB) GB of RAM — your Mac has \(MemoryInfo.format(Int64(physicalMemoryBytes)))",
+                        "Needs about \(preset.approxRAMGB) GB of RAM — your Mac can give models about \(memory.usableLabel)",
                         systemImage: "exclamationmark.triangle"
                     )
                     .font(.app(.caption2).weight(.medium))
@@ -2038,7 +2049,9 @@ private struct LocalModelRow: View {
         let socket = model.quantFile == nil
             ? DrafterGems.badge(override, modelDir: model.path, hasMtpHead: model.hasMtpHead, options: appState.serverOptions)
             : SocketBadge(stone: nil, skull: false)
-        settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType, socket: socket)
+        settingBadges = ModelOverrideBadges.badges(override, modelType: model.modelType,
+                                                   engines: ModelSettingsApply.row(for: model.path, in: appState.server.allModels)?.engines,
+                                                   socket: socket)
     }
 
     private func revealInFinder() {
@@ -2178,7 +2191,7 @@ private struct LocalModelRow: View {
                     }
                 } else if isDecisionModelType(model.modelType) {
                     UseDecisionModelButton(path: model.path, name: model.name)
-                } else if let modality = MediaModality(modelType: model.modelType) {
+                } else if let modality = MediaModality.of(modelType: model.modelType, path: model.path, rows: appState.server.allModels) {
                     // A media checkpoint is a real, loadable, servable model —
                     // it just is not a CHAT model, and until now that meant the
                     // only verb the browser offered for it was Delete. This
@@ -2409,7 +2422,7 @@ private struct ActiveDownloadRow: View {
                 .frame(width: 116, alignment: .trailing)
             } else if state.status == .failed {
                 Button {
-                    downloads.start(repoId: repoId) { appState.refreshModels() }
+                    downloads.retry(repoId: repoId) { appState.refreshModels() }
                 } label: { Text(L10n.text(downloads.hasPartialDownload(repoId) ? "Resume" : "Retry"))
                     .font(.app(.body)) }
                 .font(.app(.callout))

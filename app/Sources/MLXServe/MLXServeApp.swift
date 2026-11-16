@@ -246,6 +246,11 @@ struct MLXCoreApp: App {
         .defaultSize(width: 900, height: 640)
 
         .commands {
+            CommandGroup(replacing: .appTermination) {
+                Button { QuitCommand.perform() } label: { Text("Quit MLX-Serve")
+                    .font(.app(.body)) }
+                    .keyboardShortcut("q", modifiers: [.command])
+            }
             CommandGroup(replacing: .newItem) {
                     Button {
                         openAndFocus("chat")
@@ -391,7 +396,7 @@ struct MLXCoreApp: App {
                     Button {
                         launchClaudeCodeWithPicker(
                             baseURL: appState.server.baseURL,
-                            serverContextLength: appState.server.chatModelInfo?.contextLength)
+                            serverBudget: appState.server.chatModelInfo?.agentBudget)
                     } label: { Text("Launch Claude Code…")
                         .font(.app(.body)) }
                 }

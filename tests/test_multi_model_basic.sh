@@ -12,6 +12,7 @@
 # Defaults: root = ~/.mlx-serve/models, port = 8095.
 
 set -e
+source "$(dirname "$0")/lib/server.sh"
 
 ROOT="${1:-$HOME/.mlx-serve/models}"
 PORT="${2:-8095}"
@@ -24,7 +25,7 @@ if [ ! -d "$ROOT" ]; then
 fi
 
 # Find the first two model dirs with a supported model_type — see
-# tests/_lib_supported_models.sh and src/model_discovery.zig. Picking by
+# tests/_lib_supported_models.sh and src/host/registry/discovery.zig. Picking by
 # config.json existence alone is not enough: a partial download of an
 # unsupported arch (e.g. deepseek_v4) would crash mlx-serve on load.
 source "$(dirname "$0")/_lib_supported_models.sh"
@@ -45,7 +46,7 @@ if [ ! -x "$BINARY" ]; then
     exit 1
 fi
 
-pkill -f "mlx-serve.*--port $PORT" 2>/dev/null || true
+srv_preclean "$PORT"
 sleep 1
 LOGFILE=$(mktemp)
 "$BINARY" --model-dir "$ROOT" --model "$ROOT/$M1" --serve --port "$PORT" --max-resident-models 4 ${MLX_SERVE_TEST_EXTRA_ARGS:-} > "$LOGFILE" 2>&1 &
@@ -58,10 +59,7 @@ cleanup() {
 trap cleanup EXIT
 
 # Wait for server.
-for _ in $(seq 1 30); do
-    if curl -fs "$BASE/health" >/dev/null 2>&1; then break; fi
-    sleep 1
-done
+srv_wait_health "$BASE" 30 1 || true
 if ! curl -fs "$BASE/health" >/dev/null 2>&1; then
     echo -e "${RED}FAIL${NC} server did not start in 30s. Log:"
     tail -30 "$LOGFILE"
