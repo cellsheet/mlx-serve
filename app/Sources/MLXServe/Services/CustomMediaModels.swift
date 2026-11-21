@@ -48,6 +48,7 @@ enum CustomMediaModels {
         }
         if arch == "anima" { return .animaBase }
         if arch == "moss_image" { return .mossImageSFT_8bit }
+        if arch == "minimax_h3_image" { return .minimaxH3Image_4bit }
         return nil
     }
 
@@ -64,7 +65,11 @@ enum CustomMediaModels {
     /// rule (`ref_audio` there is a named 400), and ACE-Step advertises
     /// "audio" too but answers the music endpoint.
     private static func audioFamily(arch: String) -> AudioModelPreset? {
-        arch == "qwen3_tts" ? .qwen3TTS06B8bit : nil
+        switch arch {
+        case "qwen3_tts": return .qwen3TTS06B8bit
+        case "dense": return .mingTTS8bit
+        default: return nil
+        }
     }
 
     private static func musicFamily(arch: String) -> MusicModelPreset? {
