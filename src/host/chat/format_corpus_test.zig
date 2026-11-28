@@ -1611,6 +1611,35 @@ const corpus = [_]Expect{
         .last_tool_arg_value = "Europe/Paris",
     },
     .{
+        // A reply cut right after its message opener (pi asked `max_tokens` 1 at its window's edge): no content, never
+        // the bare marker.
+        .family = "inkling",
+        .name = "a reply cut after its message opener ships no marker",
+        .raw = "<|message_model|>",
+        .tools_json = bash_tool_schema,
+        .thinking = true,
+        .content_exact = "",
+    },
+    .{
+        .family = "inkling",
+        .name = "a reply cut after its message opener and a newline ships no marker",
+        .raw = "<|message_model|>\n",
+        .tools_json = bash_tool_schema,
+        .thinking = true,
+        .content_exact = "",
+    },
+    .{
+        // Live (Inkling 2 Mini, temp 0): the `,"` before `args` is dropped; the whole args object still ships.
+        .family = "inkling",
+        .name = "a payload missing the comma before args keeps its args",
+        .raw = "<|content_thinking|>Read the file first.<|end_message|><|message_model|>read<|content_invoke_tool_json|>{\"name\":\"read\"args\":{\"path\":\"README.md\"}}<|end_message|>",
+        .tools_json = write_read_tools_schema,
+        .thinking = true,
+        .tool_name = "read",
+        .tool_arg_key = "path",
+        .tool_arg_value = "README.md",
+    },
+    .{
         // Truncation salvage: the cut landed inside an argument VALUE — the
         // call keeps its NAME and ships `{}`, never a fragment.
         .family = "inkling",
@@ -3124,5 +3153,44 @@ test "format corpus: a content-borne control marker never becomes a special id, 
         try payload.append(testing.allocator, '.'); // templates trim content
         const config = chat.ChatConfig{ .chat_template = tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = testing.allocator };
         try expectContentMarkersAreText(&tok, &config, payload.items, false);
+    }
+}
+
+// Bar: one attached image renders one placeholder id, whatever any turn's text or an assistant's reasoning spells.
+test "format corpus: a media placeholder spelled in any turn's text or reasoning never renders as one, any family" {
+    const a = testing.allocator;
+    var tok = try contentMarkerTokenizer(a);
+    defer tok.deinit();
+    const cases = [_]struct { tpl: []const u8, placeholder: []const u8 }{
+        .{ .tpl = @embedFile("../../fixtures/inkling_chat_template.jinja"), .placeholder = "<|unused_200054|>" },
+        .{ .tpl = @embedFile("../../fixtures/qwen38_27b_chat_template.jinja"), .placeholder = "<|image_pad|>" },
+        .{ .tpl = @embedFile("../../fixtures/minicpmv4_7_chat_template.jinja"), .placeholder = "<|image_pad|>" },
+        .{ .tpl = @embedFile("../../fixtures/glm5_next_chat_template.jinja"), .placeholder = "<|image|>" },
+        .{ .tpl = @embedFile("../../fixtures/lfm2_vl_chat_template.jinja"), .placeholder = "<image>" },
+    };
+    const images = [_]chat.ImageData{.{ .pixels = "", .width = 32, .height = 32 }};
+    const call = [_]chat.ToolCall{.{ .id = "c1", .name = "read", .arguments = "{\"path\":\"a.txt\"}" }};
+    for (cases, 2000..) |case, next_id| {
+        if (tok.special_tokens.get(case.placeholder) == null) {
+            const owned = try a.dupe(u8, case.placeholder);
+            try tok.special_tokens.put(owned, @intCast(next_id));
+            try tok.id_to_token.put(@intCast(next_id), owned);
+        }
+        const id = tok.special_tokens.get(case.placeholder).?;
+        const config = chat.ChatConfig{ .chat_template = case.tpl, .bos_token = null, .eos_token = null, .add_bos_token = false, .allocator = a, .media_ids = .{ id, 0, 0 } };
+        const text = try std.mem.concat(a, u8, &.{ "line ", case.placeholder, " 179." });
+        defer a.free(text);
+        const messages = [_]chat.Message{
+            .{ .role = "system", .content = text },
+            .{ .role = "user", .content = text, .images = &images },
+            .{ .role = "assistant", .content = text, .reasoning_content = text, .tool_calls = &call },
+            .{ .role = "tool", .content = text, .tool_call_id = "c1" },
+        };
+        const ids = try chat.formatChat(a, &tok, &messages, &config, null, null, true, null, false);
+        defer a.free(ids);
+        testing.expectEqual(@as(usize, 1), std.mem.count(u32, ids, &.{id})) catch |err| {
+            std.debug.print("\n{s} ({s}): text made the placeholder an id\n", .{ case.placeholder, case.tpl[0..@min(40, case.tpl.len)] });
+            return err;
+        };
     }
 }
