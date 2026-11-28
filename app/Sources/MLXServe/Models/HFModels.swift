@@ -178,7 +178,7 @@ enum MediaModality: CaseIterable {
     init?(modelType: String) {
         if modelType.hasPrefix("flux2") || modelType.hasPrefix("krea")
             || modelType.hasPrefix("mage_flow") || modelType == "mageflow"
-            || modelType.hasPrefix("qwen_image") || modelType == "moss_image" || modelType == "minimax_h3_image" || modelType == "anima" { self = .image; return }
+            || modelType.hasPrefix("qwen_image") || modelType == "moss_image" || modelType == "minimax_h3_image" || modelType == "anima"
             || modelType == "bailingmm_moe_v2_lite" { self = .image; return }
         if modelType.hasPrefix("hunyuan3d") || modelType == "trellis2" || modelType == "pixal3d" || modelType == "idol" { self = .mesh; return }
         switch modelType {
