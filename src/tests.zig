@@ -13,6 +13,9 @@ comptime {
 
 /// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.
 export fn msv_test_process_init() void {
+    // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
+    // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
+    env.set(.MLX_ENABLE_INT8_QMM, "0");
     @import("mlx/state.zig").applyMlxCacheLimit();
 }
 
@@ -54,6 +57,7 @@ test {
     _ = @import("plugins/gemma3/proof_test.zig");
     _ = @import("plugins/inkling/proof_test.zig");
     _ = @import("plugins/inkling2/proof_test.zig");
+    _ = @import("plugins/inkling2/bill_test.zig");
     _ = @import("plugins/inkling2/served_test.zig");
     _ = @import("plugins/nemotron_h/proof_test.zig");
     _ = @import("plugins/nemotron_h/mtp_head_test.zig");
